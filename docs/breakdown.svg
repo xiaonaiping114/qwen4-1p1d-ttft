@@ -1,0 +1,99 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 475" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif">
+        <defs>
+          <linearGradient id="bkBg" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#f8fafc"/><stop offset="100%" stop-color="#f1f5f9"/>
+          </linearGradient>
+        </defs>
+        <rect width="1120" height="475" fill="url(#bkBg)" rx="12"/>
+        <text x="560" y="30" text-anchor="middle" font-size="15.5" font-weight="800" fill="#1e293b">单并发 (C=1) 端到端 TTFT 耗时结构演化（10k 文本 + 16×512×512 图像，截至 Exp 42）</text>
+
+        <g transform="translate(135,48)">
+          <rect x="0" y="0" width="14" height="14" rx="3" fill="#3b82f6"/><text x="20" y="11" font-size="11" fill="#334155">P端 NPU 净计算 (LLM+ViT)</text>
+          <rect x="180" y="0" width="14" height="14" rx="3" fill="#8b5cf6"/><text x="200" y="11" font-size="11" fill="#334155">P端 HCCL / P2P-HCCS 通信</text>
+          <rect x="360" y="0" width="14" height="14" rx="3" fill="#f59e0b"/><text x="380" y="11" font-size="11" fill="#334155">非 NPU 预处理 / ASGI / IPC</text>
+          <rect x="540" y="0" width="14" height="14" rx="3" fill="#ef4444"/><text x="560" y="11" font-size="11" fill="#334155">Proxy + Mooncake + D端接续</text>
+          <line x1="740" y1="7" x2="765" y2="7" stroke="#16a34a" stroke-width="2" stroke-dasharray="4,3"/><text x="772" y="11" font-size="11" font-weight="700" fill="#15803d">400ms 目标线</text>
+        </g>
+
+        <line x1="170" y1="84" x2="170" y2="408" stroke="#94a3b8" stroke-width="1"/>
+        <line x1="342" y1="84" x2="342" y2="408" stroke="#16a34a" stroke-width="1.8" stroke-dasharray="5,4"/>
+        <text x="342" y="424" text-anchor="middle" font-size="10.5" font-weight="800" fill="#15803d">400ms 目标</text>
+        <line x1="385" y1="84" x2="385" y2="408" stroke="#94a3b8" stroke-dasharray="3,3" opacity="0.6"/>
+        <text x="385" y="424" text-anchor="middle" font-size="9.5" fill="#64748b">500ms</text>
+        <line x1="600" y1="84" x2="600" y2="408" stroke="#e2e8f0" stroke-dasharray="3,3"/>
+        <text x="600" y="424" text-anchor="middle" font-size="10" fill="#94a3b8">1,000ms</text>
+        <line x1="815" y1="84" x2="815" y2="408" stroke="#e2e8f0" stroke-dasharray="3,3"/>
+        <text x="815" y="424" text-anchor="middle" font-size="10" fill="#94a3b8">1,500ms</text>
+        <line x1="1030" y1="84" x2="1030" y2="408" stroke="#e2e8f0" stroke-dasharray="3,3"/>
+        <text x="1030" y="424" text-anchor="middle" font-size="10" fill="#94a3b8">2,000ms</text>
+
+        <text x="160" y="112" text-anchor="end" font-size="12" font-weight="800" fill="#dc2626">V0 基线</text>
+        <text x="160" y="126" text-anchor="end" font-size="10" fill="#64748b">原始 1P1D</text>
+        <rect x="170" y="95" width="241" height="32" rx="4" fill="#3b82f6"/>
+        <text x="290" y="115" text-anchor="middle" font-size="10" font-weight="700" fill="#fff">NPU计算 ~560ms</text>
+        <rect x="411" y="95" width="112" height="32" fill="#8b5cf6"/>
+        <text x="467" y="115" text-anchor="middle" font-size="9.5" font-weight="700" fill="#fff">RoCE ~260ms</text>
+        <rect x="523" y="95" width="382" height="32" fill="#f59e0b"/>
+        <text x="714" y="115" text-anchor="middle" font-size="10" font-weight="700" fill="#fff">同步MM预处理 + 8K双块 + Eager下发 ~888ms</text>
+        <rect x="905" y="95" width="99" height="32" rx="4" fill="#ef4444"/>
+        <text x="954" y="115" text-anchor="middle" font-size="9.5" font-weight="700" fill="#fff">D接续 ~230ms</text>
+        <text x="1012" y="116" font-size="12" font-weight="800" fill="#dc2626">1,938 ms</text>
+
+        <text x="160" y="164" text-anchor="end" font-size="12" font-weight="800" fill="#1d4ed8">V4 阶段基准</text>
+        <text x="160" y="178" text-anchor="end" font-size="10" fill="#64748b">Sidecar+HCCS+ViT-DP</text>
+        <rect x="170" y="147" width="215" height="32" rx="4" fill="#3b82f6"/>
+        <text x="277" y="167" text-anchor="middle" font-size="10" font-weight="700" fill="#fff">NPU计算 ~500ms</text>
+        <rect x="385" y="147" width="84" height="32" fill="#8b5cf6"/>
+        <text x="427" y="167" text-anchor="middle" font-size="9" font-weight="700" fill="#fff">HCCL 195</text>
+        <rect x="469" y="147" width="114" height="32" fill="#f59e0b"/>
+        <text x="526" y="167" text-anchor="middle" font-size="9.5" font-weight="700" fill="#fff">Eager+分词 265</text>
+        <rect x="583" y="147" width="79" height="32" rx="4" fill="#ef4444"/>
+        <text x="622" y="167" text-anchor="middle" font-size="9" font-weight="700" fill="#fff">D接续 184</text>
+        <text x="670" y="168" font-size="12" font-weight="800" fill="#1d4ed8">1,144 ms (-41.0%)</text>
+
+        <text x="160" y="216" text-anchor="end" font-size="12" font-weight="800" fill="#6d28d9">Exp 12 破700</text>
+        <text x="160" y="230" text-anchor="end" font-size="10" fill="#64748b">首字直出+SEDP+MoE SP</text>
+        <rect x="170" y="199" width="196" height="32" rx="4" fill="#3b82f6"/>
+        <text x="268" y="219" text-anchor="middle" font-size="10" font-weight="700" fill="#fff">NPU计算 ~456ms</text>
+        <rect x="366" y="199" width="57" height="32" fill="#8b5cf6"/>
+        <text x="394" y="219" text-anchor="middle" font-size="9" font-weight="700" fill="#fff">133ms</text>
+        <rect x="423" y="199" width="34" height="32" rx="4" fill="#f59e0b"/>
+        <text x="440" y="219" text-anchor="middle" font-size="8.5" font-weight="700" fill="#fff">79</text>
+        <text x="466" y="219" font-size="12" font-weight="800" fill="#6d28d9">669 ms (-65.5%) · D接续 0ms!</text>
+
+        <text x="160" y="268" text-anchor="end" font-size="12" font-weight="800" fill="#0f766e">Exp 27 贴脸500</text>
+        <text x="160" y="282" text-anchor="end" font-size="10" fill="#64748b">QSP均衡+GDN W8A8</text>
+        <rect x="170" y="251" width="160" height="32" rx="4" fill="#3b82f6"/>
+        <text x="250" y="271" text-anchor="middle" font-size="10" font-weight="700" fill="#fff">NPU计算 ~372ms</text>
+        <rect x="330" y="251" width="31" height="32" fill="#8b5cf6"/>
+        <text x="345" y="271" text-anchor="middle" font-size="8.5" font-weight="700" fill="#fff">73</text>
+        <rect x="361" y="251" width="27" height="32" rx="4" fill="#f59e0b"/>
+        <text x="374" y="271" text-anchor="middle" font-size="8" font-weight="700" fill="#fff">63</text>
+        <text x="398" y="271" font-size="12" font-weight="800" fill="#0f766e">508 ms (-73.8%) · 吞吐首破 500 tok/s</text>
+
+        <text x="160" y="320" text-anchor="end" font-size="12" font-weight="800" fill="#0369a1">Exp 38 MME通关</text>
+        <text x="160" y="334" text-anchor="end" font-size="10" fill="#64748b">GDN全入图+MTP直退</text>
+        <rect x="170" y="303" width="146" height="32" rx="4" fill="#3b82f6"/>
+        <text x="243" y="323" text-anchor="middle" font-size="10" font-weight="700" fill="#fff">NPU计算 ~340ms</text>
+        <rect x="316" y="303" width="28" height="32" fill="#8b5cf6"/>
+        <text x="330" y="323" text-anchor="middle" font-size="8.5" font-weight="700" fill="#fff">66</text>
+        <rect x="344" y="303" width="21" height="32" rx="4" fill="#f59e0b"/>
+        <text x="354" y="323" text-anchor="middle" font-size="8" font-weight="700" fill="#fff">49</text>
+        <text x="375" y="323" font-size="12" font-weight="800" fill="#0369a1">454 ms (-76.6%) · MME 1,923.45 PASS · C16 4,720ms / 522t</text>
+
+
+        <text x="160" y="372" text-anchor="end" font-size="12" font-weight="800" fill="#15803d">🏆 Exp 42 新纪录</text>
+        <text x="160" y="386" text-anchor="end" font-size="10" fill="#64748b">C++17 epoll+FastASGI</text>
+        <rect x="170" y="355" width="145" height="32" rx="4" fill="#3b82f6"/>
+        <text x="242" y="375" text-anchor="middle" font-size="10" font-weight="700" fill="#fff">NPU计算 ~338ms</text>
+        <rect x="315" y="355" width="28" height="32" fill="#8b5cf6"/>
+        <text x="329" y="375" text-anchor="middle" font-size="8.5" font-weight="700" fill="#fff">65</text>
+        <rect x="343" y="355" width="18" height="32" rx="4" fill="#f59e0b"/>
+        <text x="352" y="375" text-anchor="middle" font-size="7.8" font-weight="700" fill="#fff">42</text>
+        <text x="370" y="375" font-size="12" font-weight="800" fill="#15803d">445 ms (-77.0%) · Min 441.8ms · RENDER 28→15.4ms!</text>
+
+        <rect x="170" y="438" width="860" height="28" rx="6" fill="#fff" stroke="#cbd5e1" stroke-width="0.9"/>
+        <text x="600" y="456" text-anchor="middle" font-size="10.5" fill="#475569">
+          <tspan font-weight="800" fill="#1e293b">决胜 400ms 边界：</tspan>Exp 42 用纯 C++17 Zero-GIL epoll HTTP 砍半 RENDER 后已冲至 444.9ms，Exp 43 叠加 FastMeta + 合并 SE/Router GEMM + Mallm 栈直冲 430ms！
+        </text>
+      </svg>
