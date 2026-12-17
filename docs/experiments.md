@@ -122,4 +122,4 @@ Exp 38 的 ASGI 快速路径实际回退到 FastAPI。Exp 39–41 用于定位�
 
 ## 图表来源
 
-首页两张图使用本页表格中的代表性版本。修改表格后，在仓库根目录运行 `python3 docs/render_charts.py` 即可重建。原报告保留了更细的早期节点和估算分项，可查看[单并发至 Exp 42](history/ttft-c1.svg)、[16 并发至 Exp 38](history/ttft-c16.svg) 和[早期耗时拆分](breakdown.svg)。早期图中的目标值和耗时估算不计入 009 实测。
+首页两张图在原报告 SVG 上续画。单并发从 Exp 42 往后补充，16 并发从 Exp 38 往后补充，分别选取刷新该项最低平均延迟的版本。新增节点的数据取自本页表格，在仓库根目录运行 `python3 docs/render_charts.py` 即可重建。原图见[单并发至 Exp 42](history/ttft-c1.svg)、[16 并发至 Exp 38](history/ttft-c16.svg) 和[早期耗时拆分](breakdown.svg)。早期图中的目标值和耗时估算不计入 009 实测。
