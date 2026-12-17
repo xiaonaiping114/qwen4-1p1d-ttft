@@ -29,8 +29,8 @@ def read_results():
     for line in (DOCS / "experiments.md").read_text(encoding="utf-8").splitlines():
         if line.startswith("| "):
             row = [v.strip() for v in line.strip("|").split("|")]
-            if row[0] in ("V0", "V4", "009 复测") or row[0].isdigit():
-                rows[row[0]] = (float(row[2]), float(row[3]), float(row[5]))
+            if row[0] == "V0" or row[0].isdigit():
+                rows[row[0]] = (float(row[2]), float(row[3]))
     return rows
 
 
@@ -44,48 +44,37 @@ def move(elements, dx, dy=0):
 
 def render(single, rows):
     name = "ttft-c1.svg" if single else "ttft-c16.svg"
-    root = ET.parse(DOCS / "history" / name).getroot()
+    original = (DOCS / name).read_bytes().decode("utf-8")
+    root = ET.fromstring(original)
     nodes = C1 if single else C16
     column = 0 if single else 1
     step, zero, scale = (60, 545, 0.23) if single else (82, 468, 0.024)
     base, last = rows["V0"][column], rows[nodes[-1][0]][column]
-    retest = rows["009 复测"][column]
     percent = 100 * (1 - last / base)
     extra = step * len(nodes)
     _, _, width, height = map(int, root.get("viewBox").split())
-    root.set("viewBox", f"0 0 {width + extra} {height}")
-    root[1].set("width", str(width + extra))
-    move(root[2:4], extra / 2)
-    root[2].text = root[2].text.split("→")[0] + f"→ 009 {last:,.2f}ms！）"
+    # The entire original SVG is embedded verbatim at its own intrinsic size.
+    # Only generate elements for the continuation, reusing the original defs.
     dots = root.findall("svg:circle", {"svg": NS})
-    count = len(dots) + len(nodes)
-    root[3].text = (
-        f"单并发平均 TTFT (ms) · 共 {count} 个 1P1D 里程碑 · 绿色实线 = 主线 · 青色虚线 = 过渡探索"
-        if single else
-        f"16 并发平均 TTFT (ms) · 共 {count} 个 1P1D 里程碑 · 4 轮 × 16 条请求，含首轮"
-    )
+    extension = ET.Element("g")
     for line in root.findall("svg:line", {"svg": NS}):
         if line.get("x2") != line.get("x1"):
-            line.set("x2", str(int(line.get("x2")) + extra))
+            grid = deepcopy(line)
+            grid.set("x1", line.get("x2"))
+            grid.set("x2", str(int(line.get("x2")) + extra))
+            extension.append(grid)
 
     # Reuse the original card, connector, marker, delta pill and trophy.
     def card(dot):
         start = list(root).index(dot) - 1
         return root[start:start + 8]
 
-    # Clear the tick label behind the V0 card, without moving the point.
-    baseline = card(dots[0])
-    move(baseline[2:6], 0, 72)
-    baseline[0].set("y2", baseline[2].get("y"))
-    trophy = card(dots[-1])
-    highlight = deepcopy(trophy)
-    normal = card(dots[-2])
+    highlight, normal = card(dots[-1]), card(dots[-2])
     x0 = int(dots[-1].get("cx"))
-    previous = rows["42" if single else "38"][column]
-    trophy[3].text = "Exp 42·C=1" if single else "Exp 38·GDN"
-    trophy[4].text = f"{previous:,.1f}ms"
-    trophy[5].text = "C++17 epoll + ASGI" if single else "稳态 4,159ms · 522 tok/s"
-    footer = root[-7:]
+    y0 = float(dots[-1].get("cy"))
+    old_key = "42" if single else "38"
+    previous = rows[old_key][column]
+    labels = ET.Element("g")
     points = []
     for i, (key, title, detail, top) in enumerate(nodes, 1):
         value = rows[key][column]
@@ -106,26 +95,40 @@ def render(single, rows):
         label.text, note.text = title, detail
         number.text = f"{value:,.2f}ms" + (f"·↓{percent:.1f}%" if final else "")
         delta.text = f"↓{previous - value:.2f}ms"
-        root[-7:-7] = group
+        labels.extend(group)
         previous = value
 
-    area = root.findall("svg:path", {"svg": NS})[-1]
-    curve = root.findall("svg:polyline", {"svg": NS})[-1]
-    curve.set("points", curve.get("points") + " " + " ".join(points))
-    end = f"L{x0},{zero}"
-    area.set("d", area.get("d").replace(end, "L" + " L".join(points) + f" L{x},{zero}"))
-    footer[0].set("width", str(int(footer[0].get("width")) + extra))
-    move(footer[3:], extra)
-    stats = "P50 422.56 / Min 419.94 / Max 438.11 ms" if single else "稳态 4,088.33 ms，吞吐 536.85 tok/s"
-    footer[2].text = f"V0 {base:,.1f} ms → 009 {last:,.2f} ms（{stats}） · 冷启动复测 {retest:,.2f} ms"
-    footer[4].text = f"↓ {base-last:,.1f} ms (降幅 {percent:.1f}%)"
-    if single:
-        ratio = rows["V4"][0] / last
-        footer[6].text = f"较 V4 降低 {100*(1-1/ratio):.1f}% ({ratio:.2f}×)"
-    else:
-        speed = rows["009"][2]
-        footer[6].text = f"吞吐 291.8 → {speed:.2f} (+{100*(speed/rows['V0'][2]-1):.1f}%)"
-    (DOCS / name).write_text(ET.tostring(root, encoding="unicode") + "\n", encoding="utf-8")
+    area = deepcopy(root.findall("svg:path", {"svg": NS})[-1])
+    curve = deepcopy(root.findall("svg:polyline", {"svg": NS})[-1])
+    start = f"{x0},{y0}"
+    area.set("d", f"M{start} L" + " L".join(points) + f" L{x},{zero} L{x0},{zero} Z")
+    # Keep the fill off the existing trophy card and start at the marker rim.
+    box = highlight[2]
+    right = int(box.get("x")) + int(box.get("width")) + 2
+    top = int(box.get("y")) - 2
+    bottom = top + int(box.get("height")) + 4
+    area.set("d", area.get("d").replace(
+        f"L{x0},{zero} Z", f"L{x0},{zero} V{bottom} H{right} V{top} H{x0} Z"))
+    curve.set("points", " ".join([f"{x0+10},{y0}", *points]))
+    extension.extend([area, curve, labels])
+    heading = deepcopy(root[2])
+    heading.set("x", str(width + extra // 2))
+    heading.text = f"Exp {old_key} → 009 · {last:,.2f} ms"
+    badge, caption = deepcopy(root[-2:])
+    move([badge, caption], width + extra / 2 - float(caption.get("x")))
+    caption.text = f"009 较 V0 降低 {percent:.1f}%（↓{base-last:,.1f} ms）"
+    extension.extend([heading, badge, caption])
+
+    bg = root[1].get("fill")
+    svg = (
+        f'<svg xmlns="{NS}" viewBox="0 0 {width+extra} {height}" font-family="{root.get("font-family")}">\n'
+        f'<rect x="{width-12}" width="{extra+12}" height="{height}" rx="12" fill="{bg}"/>\n'
+        f'<svg width="{width}" height="{height}">\n'
+        + original + '</svg>\n'
+        + ET.tostring(extension, encoding="unicode") + '\n</svg>\n'
+    )
+    ET.fromstring(svg)
+    (DOCS / name.replace(".svg", "-009.svg")).write_bytes(svg.encode("utf-8"))
 
 
 if __name__ == "__main__":
