@@ -20,7 +20,7 @@ if str(PATCHES) in sys.path:
 
 
 def test_syntax_and_configs() -> None:
-    print("[1/9] Checking Python syntax, Bash syntax, and JSON configs...")
+    print("[1/10] Checking Python syntax, Bash syntax, and JSON configs...")
     py_files = sorted(
         list(PATCHES.rglob("*.py")) + list((ROOT / "config").glob("*.py"))
         + list((ROOT / "eval" / "scripts").glob("*.py"))
@@ -45,8 +45,8 @@ def test_syntax_and_configs() -> None:
     assert len(cfg_files) >= 7
     for cf in cfg_files:
         d = json.loads(cf.read_text(encoding="utf-8"))
-        if cf.name == "moe_ep4_lpt_perm.json":
-            assert d["ep_size"] == 4 and len(d["layers"]) == 41
+        if cf.name in ("moe_ep4_lpt_perm.json", "moe_ep4_lpt_perm_v2.json"):
+            assert d["ep_size"] == 4 and len(d["layers"]) == (40 if "_v2" in cf.name else 41)
             assert all(sorted(layer) == list(range(256)) for layer in d["layers"])
             continue
         for key in ("candidate_id", "common", "prefill", "decode", "proxy"):
@@ -62,7 +62,7 @@ def test_syntax_and_configs() -> None:
 
 
 def test_cpu_set_and_smart_resize() -> None:
-    print("[2/9] Testing CPU set parser & smart_resize...")
+    print("[2/10] Testing CPU set parser & smart_resize...")
     sys.path.insert(0, str(PATCHES / "platform"))
     import patch_mm_opt.sidecar.worker as wmod
 
@@ -98,7 +98,7 @@ def test_cpu_set_and_smart_resize() -> None:
 
 
 def test_batched_patchify_bit_exact() -> None:
-    print("[3/9] Testing 8D batched patchify mathematical bit-exactness...")
+    print("[3/10] Testing 8D batched patchify mathematical bit-exactness...")
     import numpy as np
 
     def hf_ref_patchify_np(imgs_bchw: np.ndarray, ps: int, tps: int, ms: int) -> np.ndarray:
@@ -126,7 +126,7 @@ def test_batched_patchify_bit_exact() -> None:
 
 
 def test_sidecar_worker_and_header_only() -> None:
-    print("[4/9] Testing SidecarWorker (full uint8 + EXIF + RGBA + header_only)...")
+    print("[4/10] Testing SidecarWorker (full uint8 + EXIF + RGBA + header_only)...")
     if importlib.util.find_spec("PIL") is None or importlib.util.find_spec("requests") is None:
         print("  Skipping PIL/requests worker test")
         return
@@ -183,7 +183,7 @@ def test_sidecar_worker_and_header_only() -> None:
 
 
 def test_pd_skip_mm_serialization() -> None:
-    print("[5/9] Testing PD skip-decode-MM metadata serialization...")
+    print("[5/10] Testing PD skip-decode-MM metadata serialization...")
     sys.path.insert(0, str(PATCHES / "platform"))
     import patch_rsi_pd_skip_decode_mm as pdmod
 
@@ -212,7 +212,7 @@ def test_pd_skip_mm_serialization() -> None:
 
 
 def test_diff_profiles_tool() -> None:
-    print("[6/9] Testing diff_profiles.py CSV parser & CAKE bound classifier...")
+    print("[6/10] Testing diff_profiles.py CSV parser & CAKE bound classifier...")
     sys.path.insert(0, str(ROOT / "profiling" / "scripts"))
     import diff_profiles as dp
 
@@ -247,18 +247,19 @@ def test_diff_profiles_tool() -> None:
 
 
 def test_proxy_modes() -> None:
-    print("[7/9] Checking proxy flags against the P and D settings...")
+    print("[7/10] Checking proxy flags against the P and D settings...")
     sys.path.insert(0, str(ROOT / "config"))
     from proxy_args import args
     for prefix, expected in [("b3_off", []), ("iter_004", []), ("ttft_06", ["--strip-d-messages"]),
                              ("ttft_38", ["--strip-d-messages", "--reuse-prefilled-tokens"]),
+                             ("ag_iter_009", ["--strip-d-messages", "--reuse-prefilled-tokens"]),
                              ("ttft_43", ["--strip-d-messages", "--reuse-prefilled-tokens"])]:
         cfg = json.loads(next((ROOT / "config").glob(prefix + "*.json")).read_text())
         assert args(cfg) == expected
 
 
 def test_triton_kernel_helpers() -> None:
-    print("[8/9] Testing patch_rsi_triton_kernels 910B helpers & ODD+EVEN HC guard...")
+    print("[8/10] Testing patch_rsi_triton_kernels 910B helpers & ODD+EVEN HC guard...")
     sys.path.insert(0, str(PATCHES / "worker"))
     import patch_rsi_triton_kernels as tk
 
@@ -289,7 +290,7 @@ def test_triton_kernel_helpers() -> None:
 
 
 def test_deploy_patches_idempotent() -> None:
-    print("[9/9] Testing deploy_patches.sh idempotency, legacy cleanup & strict patch-only scope...")
+    print("[9/10] Testing deploy_patches.sh idempotency, legacy cleanup & strict patch-only scope...")
     with tempfile.TemporaryDirectory() as td:
         mock_rsi = Path(td) / "rsi"
         va_patch = mock_rsi / "src" / "vllm-ascend" / "vllm_ascend" / "patch"
@@ -335,6 +336,43 @@ def test_deploy_patches_idempotent() -> None:
         print("  deploy_patches.sh idempotent, legacy-safe & 100% confined to vllm_ascend/patch/!")
 
 
+def test_009_overlay() -> None:
+    print("[10/10] Checking 009 settings and read-only cache overlay...")
+    sys.path.insert(0, str(ROOT / "config"))
+    from contextlib import redirect_stderr
+    from cache_overlay import CACHE, prepare
+    cfg = json.loads(next((ROOT / "config").glob("ag_iter_009*.json")).read_text())
+    for role in ("prefill", "decode"):
+        env = cfg[role]["env"]
+        assert env["RSI_ASYNC_OP_DISPATCH"] == "1" and env["RSI_LM_HEAD_W8A8"] == "0"
+    env = cfg["prefill"]["env"]
+    assert env["RSI_MOE_LPT_PERM_FILE"] == "/rsi/config/moe_ep4_lpt_perm_v2.json"
+    assert env["RSI_QSA_OPROJ_ND"] == "1"
+    for name in ("RSI_TEXTGR_INT8_NORM", "RSI_OVERLAP_SE_DOWNPROJ", "RSI_QSA_NPUGRAPH"):
+        assert env[name] == "0"
+    with tempfile.TemporaryDirectory() as td:
+        src = Path(td)
+        base = src / CACHE
+        base.parent.mkdir(parents=True)
+        assert prepare({}, src) == ""
+        original = "alignment = math.lcm(16, *dtype_sizes)\nslot_backing_size = round_up(cursor, alignment)\n"
+        base.write_text(original)
+        with redirect_stderr(io.StringIO()) as warning:
+            mount = prepare(cfg, src)
+            assert mount.endswith(f"dst=/vllm-workspace/{CACHE},readonly")
+            assert prepare(cfg, src) == mount and base.read_text() == original
+        assert "differs from 009" in warning.getvalue()
+        patched = (src / "cache_config_009.py").read_text()
+        assert "math.lcm(512, *dtype_sizes)" in patched and "max(alignment, 4096)" in patched
+        base.write_text(original * 2)
+        try:
+            prepare(cfg, src)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Ambiguous input should fail")
+
+
 if __name__ == "__main__":
     test_syntax_and_configs()
     test_cpu_set_and_smart_resize()
@@ -345,4 +383,5 @@ if __name__ == "__main__":
     test_proxy_modes()
     test_triton_kernel_helpers()
     test_deploy_patches_idempotent()
-    print("\nALL 9/9 LOCAL OFFLINE TESTS PASSED!")
+    test_009_overlay()
+    print("\nALL 10/10 LOCAL OFFLINE TESTS PASSED!")

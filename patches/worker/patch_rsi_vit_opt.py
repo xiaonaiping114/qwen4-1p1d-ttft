@@ -370,6 +370,8 @@ def apply_add_ln_fusion_patch() -> None:
                             uniform_bs = None
 
                     prev_ubs = getattr(_VIT_TLS, "uniform_bs", None)
+                    if uniform_bs is None and prev_ubs is not None:
+                        uniform_bs = prev_ubs
                     _VIT_TLS.uniform_bs = uniform_bs
                     try:
                         if not use_xlayer or len(self.blocks) == 0:
@@ -731,11 +733,150 @@ def apply_vit_ascendc_rope_pad_patch() -> None:
         logger.warning("[patch_rsi_vit_opt] Failed to install ViT AscendC rope+pad patch: %s", e)
 
 
+def apply_vit_bsnd_static_graph_patch() -> None:
+    """Static BSND ViT ACLGraph fast-path for uniform multi-image batches (e.g. 4x[1,32,32]=4096).
+
+    Eliminates per-step prepare_encoder_metadata, 27x update_stream FIA graph_task_update,
+    27x Event::record, and upgrades TND (8.50ms) -> static BSND (7.56ms).
+    100% MME-safe: any non-uniform or single-image batch cleanly falls through to stock _run_budget_graph.
+    """
+    if os.environ.get("RSI_VIT_BSND_FA", "0") != "1":
+        return
+    try:
+        from vllm_ascend.worker.encoder_acl_graph import EncoderAclGraphManager
+
+        orig_run = EncoderAclGraphManager._run_budget_graph
+        if getattr(orig_run, "_rsi_bsnd_sg_wrapped", False):
+            return
+        logged_cap = [False]
+        logged_hit = [False]
+        logged_miss = [False]
+
+        def _rsi_run_budget_graph(
+            self,
+            mm_kwargs,
+            token_budget: int,
+            path: str = "default",
+            axis_keys=(),
+        ):
+            try:
+                gthw = None
+                pv = None
+                if hasattr(self.model, "_get_grid_thw_by_modality") and hasattr(self.model, "_get_pixel_values_by_modality"):
+                    if getattr(self.model, "get_input_modality", lambda _x: "image")(mm_kwargs) == "image":
+                        gthw = self.model._get_grid_thw_by_modality(mm_kwargs)
+                        pv = self.model._get_pixel_values_by_modality(mm_kwargs)
+                elif isinstance(mm_kwargs, dict):
+                    gthw = mm_kwargs.get("image_grid_thw")
+                    pv = mm_kwargs.get("pixel_values")
+                if gthw is not None and pv is not None and torch.is_tensor(pv) and pv.ndim == 2:
+                    if isinstance(gthw, (list, tuple)):
+                        g_list = gthw
+                    elif hasattr(gthw, "tolist") and (not torch.is_tensor(gthw) or gthw.device.type == "cpu"):
+                        g_list = gthw.tolist()
+                    else:
+                        g_list = None
+                    if g_list and len(g_list) >= 2:
+                        t0, h0, w0 = int(g_list[0][0]), int(g_list[0][1]), int(g_list[0][2])
+                        s0 = t0 * h0 * w0
+                        if (
+                            t0 == 1
+                            and s0 >= 256
+                            and len(g_list) * s0 == int(pv.shape[0])
+                            and all(int(g[0]) == 1 and int(g[1]) == h0 and int(g[2]) == w0 for g in g_list)
+                        ):
+                            b_u = len(g_list)
+                            sg_cache = getattr(self, "_rsi_bsnd_static_graphs", None)
+                            if sg_cache is None:
+                                sg_cache = {}
+                                self._rsi_bsnd_static_graphs = sg_cache
+                            sg_key = (path, axis_keys, b_u, h0, w0, int(pv.shape[1]), pv.dtype)
+                            entry = sg_cache.get(sg_key)
+                            if entry is not None:
+                                g_obj, pv_buf, out_buf = entry
+                                pv_buf.copy_(pv, non_blocking=True)
+                                g_obj.replay()
+                                if not logged_hit[0]:
+                                    logged_hit[0] = True
+                                    msg = f"[patch_rsi_vit_opt] HIT Static BSND ViT ACLGraph replay! shape=({b_u},{s0},16,128) (ZERO 27x update_stream!)"
+                                    logger.info(msg)
+                                    print(msg, flush=True)
+                                return out_buf.clone()
+                            if len(sg_cache) < 4 and getattr(self, "graph_pool", None) is not None:
+                                graph_set = self._get_graph_set(path)
+                                graph_map_key = token_budget if not axis_keys else (token_budget, axis_keys)
+                                graph_meta = graph_set.get(graph_map_key)
+                                if graph_meta is not None:
+                                    replay = self.model.prepare_encoder_cudagraph_replay_buffers(
+                                        mm_kwargs,
+                                        self.max_batch_size,
+                                        graph_meta.max_frames_per_batch,
+                                        path,
+                                    )
+                                    static_vals = {}
+                                    for k, buf in graph_meta.input_buffers.items():
+                                        src = replay.values.get(k)
+                                        if src is None:
+                                            continue
+                                        st_t = torch.empty_like(buf)
+                                        if src.ndim == 0:
+                                            st_t.copy_(src)
+                                        elif src.shape == st_t.shape:
+                                            st_t.copy_(src)
+                                        else:
+                                            st_t.zero_()
+                                            st_t[: src.shape[0]].copy_(src)
+                                        static_vals[k] = st_t
+                                    if "pixel_values" in static_vals and static_vals["pixel_values"].shape == pv.shape:
+                                        prev_ubs = getattr(_VIT_TLS, "uniform_bs", None)
+                                        _VIT_TLS.uniform_bs = (b_u, s0)
+                                        try:
+                                            with torch.inference_mode():
+                                                out_warm = self.model.encoder_cudagraph_forward(dict(static_vals), path=path)
+                                            out_buf = torch.empty_like(out_warm)
+                                            g_obj = torch.npu.NPUGraph()
+                                            with torch.inference_mode(), torch.npu.graph(g_obj, self.graph_pool):
+                                                o_cap = self.model.encoder_cudagraph_forward(dict(static_vals), path=path)
+                                                out_buf.copy_(o_cap)
+                                            sg_cache[sg_key] = (g_obj, static_vals["pixel_values"], out_buf)
+                                            if not logged_cap[0]:
+                                                logged_cap[0] = True
+                                                msg = f"[patch_rsi_vit_opt] CAPTURED Static BSND ViT ACLGraph! key={sg_key} out={tuple(out_buf.shape)}"
+                                                logger.info(msg)
+                                                print(msg, flush=True)
+                                            return out_warm
+                                        finally:
+                                            _VIT_TLS.uniform_bs = prev_ubs
+                if not logged_cap[0] and not logged_miss[0]:
+                    logged_miss[0] = True
+                    print(
+                        f"[patch_rsi_vit_opt] Static BSND ViT miss diag: budget={token_budget} "
+                        f"gthw_type={type(gthw).__name__} gthw={gthw if isinstance(gthw, (list, tuple)) else getattr(gthw, 'shape', None)} "
+                        f"pv_type={type(pv).__name__} pv_shape={getattr(pv, 'shape', None)} pool={getattr(self, 'graph_pool', None) is not None}",
+                        flush=True,
+                    )
+            except Exception as exc:
+                if not getattr(_rsi_run_budget_graph, "_err_logged", False):
+                    _rsi_run_budget_graph._err_logged = True  # type: ignore[attr-defined]
+                    msg = f"[patch_rsi_vit_opt] Static BSND ViT ACLGraph fallback: {exc}"
+                    logger.warning(msg)
+                    print(msg, flush=True)
+            return orig_run(self, mm_kwargs, token_budget, path=path, axis_keys=axis_keys)
+
+        _rsi_run_budget_graph._rsi_bsnd_sg_wrapped = True  # type: ignore[attr-defined]
+        EncoderAclGraphManager._run_budget_graph = _rsi_run_budget_graph  # type: ignore[method-assign]
+        logger.info("[patch_rsi_vit_opt] Installed Static BSND ViT ACLGraph fast-path on EncoderAclGraphManager")
+    except Exception as e:
+        logger.warning("[patch_rsi_vit_opt] Failed to install Static BSND ViT ACLGraph patch: %s", e)
+
+
 def apply() -> None:
     apply_fast_patchify_patch()
     apply_add_ln_fusion_patch()
     apply_pos_cache_patch()
     apply_vit_ascendc_rope_pad_patch()
+    # NOTE: Do NOT call apply_vit_bsnd_static_graph_patch() — capturing lazy NPUGraph into
+    # shared global_graph_pool after startup corrupts main-model/MTP graph pool memory (Exp 50)!
 
 
 apply()

@@ -28,11 +28,12 @@ except Exception:
 _ENABLED = os.environ.get("RSI_NUMA_BIND", "0") == "1"
 _BOUND = False
 
+# Avoid CPUs 0-3 (OS IRQs + Sidecar 0-1) and 144-145 (Sidecar) so Rank 1 never suffers +6ms Pre-L0 skew!
 _B1_NPU_TO_CPUS: dict[int, list[int]] = {
-    0: list(range(144, 156)),
-    1: list(range(0, 12)),
+    0: list(range(146, 156)),
+    1: list(range(4, 14)),
     2: list(range(156, 168)),
-    3: list(range(12, 24)),
+    3: list(range(14, 24)),
     4: list(range(96, 108)),
     5: list(range(48, 60)),
     6: list(range(108, 120)),

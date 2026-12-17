@@ -45,6 +45,106 @@ _COLLECT_SAMPLES = max(1, int(os.environ.get("RSI_MOE_COLLECT_SAMPLES", "6")))
 _COLLECT_NOW_ACTIVE = False
 _PATCHED = False
 
+_HIST_STATE: dict[str, Any] = {
+    "done": False,
+    "counts": {},
+    "samples": {},
+    "perms": {},
+    "ep_size": 4,
+    "num_logical": 256,
+    "ep_rank": -1,
+    "cur_layer": 0,
+}
+
+
+def record_full_topk_ids(topk_ids_full: torch.Tensor) -> None:
+    """Record FULL all-gathered topk_ids (ALL 4 ranks: Image + Text!) on Rank 0 when COLLECT_LPT_NOW is active."""
+    global _COLLECT_NOW_ACTIVE
+    if (
+        not _COLLECT_NOW_ACTIVE
+        or _HIST_STATE["done"]
+        or _HIST_STATE["ep_rank"] != 0
+        or not _COLLECT_HIST_FILE
+        or torch.compiler.is_compiling()
+        or torch.npu.is_current_stream_capturing()
+    ):
+        return
+    try:
+        if not isinstance(topk_ids_full, torch.Tensor) or topk_ids_full.shape[0] < 4096:
+            return
+        l_idx = int(_HIST_STATE["cur_layer"])
+        _HIST_STATE["cur_layer"] = l_idx + 1
+        if l_idx >= 40:
+            return
+        num_e = int(_HIST_STATE["num_logical"])
+        n_seen = _HIST_STATE["samples"].get(l_idx, 0)
+        if n_seen >= _COLLECT_SAMPLES:
+            return
+        bc = torch.bincount(topk_ids_full.reshape(-1).to(torch.int64), minlength=num_e).cpu()
+        if l_idx not in _HIST_STATE["counts"]:
+            _HIST_STATE["counts"][l_idx] = bc
+        else:
+            _HIST_STATE["counts"][l_idx] += bc
+        _HIST_STATE["samples"][l_idx] = n_seen + 1
+        if l_idx == 39:
+            logger.info(
+                "[patch_rsi_moe_balanced_ep] Collected FULL-SEQ sample %d/%d (tokens=%d, all 4 ranks)",
+                _HIST_STATE["samples"][39],
+                _COLLECT_SAMPLES,
+                int(topk_ids_full.shape[0]),
+            )
+        if len(_HIST_STATE["samples"]) >= 40 and all(
+            _HIST_STATE["samples"].get(i, 0) >= _COLLECT_SAMPLES for i in range(40)
+        ):
+            _HIST_STATE["done"] = True
+            _COLLECT_NOW_ACTIVE = False
+            import json
+
+            ep_size = int(_HIST_STATE["ep_size"])
+            out_layers = []
+            orig_imb, lpt_imb = [], []
+            for li in range(40):
+                c_new = _HIST_STATE["counts"].get(li)
+                cur_p = _HIST_STATE["perms"].get(li)
+                if c_new is None or cur_p is None:
+                    out_layers.append([k * ep_size + r for r in range(ep_size) for k in range(num_e // ep_size)])
+                    continue
+                c_orig = [0] * num_e
+                for new_e, cnt in enumerate(c_new.tolist()):
+                    c_orig[cur_p[new_e]] = cnt
+                lpt_p = _compute_lpt_perm(c_orig, ep_size, layer_idx=li)
+                out_layers.append(lpt_p)
+                ln = num_e // ep_size
+                cur_loads = [sum(c_new[r * ln : (r + 1) * ln].tolist()) for r in range(ep_size)]
+                new_loads = [sum(c_orig[e] for e in lpt_p[r * ln : (r + 1) * ln]) for r in range(ep_size)]
+                orig_imb.append(max(cur_loads) / max(1, sum(cur_loads) / ep_size))
+                lpt_imb.append(max(new_loads) / max(1, sum(new_loads) / ep_size))
+            out_path = _COLLECT_HIST_FILE
+            payload = {"ep_size": ep_size, "num_experts": num_e, "layers": out_layers}
+            try:
+                tmp_f = out_path + ".tmp"
+                with open(tmp_f, "w", encoding="utf-8") as f:
+                    json.dump(payload, f)
+                os.replace(tmp_f, out_path)
+            except OSError:
+                out_path = "/rsi/logs/" + os.path.basename(_COLLECT_HIST_FILE)
+                tmp_f = out_path + ".tmp"
+                with open(tmp_f, "w", encoding="utf-8") as f:
+                    json.dump(payload, f)
+                os.replace(tmp_f, out_path)
+            logger.info(
+                "[patch_rsi_moe_balanced_ep] SAVED %d-layer FULL-SEQ 2-opt LPT EP=%d perm to %s! avg max/mean: %.3fx -> %.3fx",
+                len(out_layers),
+                ep_size,
+                out_path,
+                sum(orig_imb) / max(1, len(orig_imb)),
+                sum(lpt_imb) / max(1, len(lpt_imb)),
+            )
+    except Exception as exc:
+        logger.warning("[patch_rsi_moe_balanced_ep] Full-seq hist collect error: %s", exc)
+        _HIST_STATE["done"] = True
+        _COLLECT_NOW_ACTIVE = False
+
 
 def _load_lpt_perms(ep_size: int, num_e: int) -> list[list[int]] | None:
     if not _LPT_PERM_FILE or not os.path.isfile(_LPT_PERM_FILE):
@@ -68,17 +168,50 @@ def _load_lpt_perms(ep_size: int, num_e: int) -> list[list[int]] | None:
         return None
 
 
-def _compute_lpt_perm(counts: list[int], ep_size: int) -> list[int]:
-    """Greedy LPT balanced partition of num_e experts into ep_size bins of exact size local_n."""
+def _compute_lpt_perm(counts: list[int], ep_size: int, layer_idx: int = 0) -> list[int]:
+    """LPT + 2-opt pairwise local-swap balanced partition of num_e experts into ep_size bins of exact size local_n.
+
+    Uses rotating tie-break by layer_idx so Rank 0 is NEVER monotonically heaviest across 40 layers,
+    and optimizes effective compute cost (counts[e] + fixed active-expert overhead) via 2-opt swaps.
+    """
     num_e = len(counts)
     local_n = num_e // ep_size
-    order = sorted(range(num_e), key=lambda e: (-counts[e], e))
+    # Small active-expert base cost (equivalent to ~16 tokens) models GroupedMatmul launch/tile floor
+    costs = [(counts[e] + (16 if counts[e] > 0 else 0)) for e in range(num_e)]
+    order = sorted(range(num_e), key=lambda e: (-costs[e], e))
     bins: list[list[int]] = [[] for _ in range(ep_size)]
     loads = [0] * ep_size
     for e in order:
-        best_r = min((r for r in range(ep_size) if len(bins[r]) < local_n), key=lambda r: (loads[r], len(bins[r]), r))
+        best_r = min(
+            (r for r in range(ep_size) if len(bins[r]) < local_n),
+            key=lambda r: (loads[r], len(bins[r]), (r - layer_idx) % ep_size),
+        )
         bins[best_r].append(e)
-        loads[best_r] += counts[e]
+        loads[best_r] += costs[e]
+    # 2-opt pairwise swap refinement to crush residual max-min load gap to ~0
+    for _ in range(64):
+        hi = max(range(ep_size), key=lambda r: loads[r])
+        lo = min(range(ep_size), key=lambda r: loads[r])
+        gap = loads[hi] - loads[lo]
+        if gap <= 2:
+            break
+        best_swap = None
+        best_new_gap = gap
+        for i_hi, e_hi in enumerate(bins[hi]):
+            c_hi = costs[e_hi]
+            for i_lo, e_lo in enumerate(bins[lo]):
+                delta = c_hi - costs[e_lo]
+                if 0 < delta < gap:
+                    new_gap = abs(gap - 2 * delta)
+                    if new_gap < best_new_gap:
+                        best_new_gap = new_gap
+                        best_swap = (i_hi, i_lo, delta)
+        if best_swap is None:
+            break
+        i_hi, i_lo, delta = best_swap
+        bins[hi][i_hi], bins[lo][i_lo] = bins[lo][i_lo], bins[hi][i_hi]
+        loads[hi] -= delta
+        loads[lo] += delta
     perm: list[int] = []
     for r in range(ep_size):
         bins[r].sort()
@@ -173,6 +306,10 @@ def apply() -> None:
                         self._rsi_rr_num_logical = num_logical
                         self._rsi_rr_layer_idx = l_idx
                         self._rsi_rr_perm = perm_list
+                        _HIST_STATE["ep_size"] = ep_size
+                        _HIST_STATE["num_logical"] = num_logical
+                        _HIST_STATE["ep_rank"] = ep_rank
+                        _HIST_STATE["perms"][l_idx] = list(perm_list)
                         if not logged_init[0]:
                             logged_init[0] = True
                             logger.info(
@@ -189,125 +326,52 @@ def apply() -> None:
             _rsi_routed_init._rsi_rr_ep_wrapped = True  # type: ignore[attr-defined]
             RoutedCls.__init__ = _rsi_routed_init  # type: ignore[method-assign]
 
-        # Optional 1-shot zero-overhead routing histogram collector (Rank 0, warmup only -> writes LPT JSON!)
-        if _COLLECT_HIST_FILE and hasattr(RoutedCls, "_select_experts"):
-            orig_select = RoutedCls._select_experts
-            if not getattr(orig_select, "_rsi_hist_wrapped", False):
-                hist_state: dict[str, Any] = {"done": False, "counts": {}, "samples": {}, "perms": {}}
+        # Guarded eager bypass ONLY when /rsi/logs/COLLECT_LPT_NOW exists (1 stat/step, 0 overhead otherwise!)
+        # Keep ModelCudaGraphManager.dispatch untouched so num_tokens stays padded to 14336/16384 (% 4 == 0)!
+        # Full-sequence (ALL 4 ranks: Image+Text!) topk_ids are recorded in patch_rsi_p2p_hccs.rsi_sp_moe_preag!
+        if _COLLECT_HIST_FILE:
+            try:
+                from vllm_ascend.compilation.acl_graph import ACLGraphWrapper
+                from vllm_ascend.compilation.breakable_aclgraph import BreakableACLGraphWrapper
 
-                def _rsi_select_collect(self: Any, *args: Any, **kwargs: Any):
-                    res = orig_select(self, *args, **kwargs)
-                    if (
-                        not hist_state["done"]
-                        and getattr(self, "_rsi_rr_ep_armed", False)
-                        and getattr(self, "_rsi_rr_ep_rank", -1) == 0
-                        and not torch.compiler.is_compiling()
-                        and not torch.npu.is_current_stream_capturing()
-                        and os.path.exists("/rsi/logs/COLLECT_LPT_NOW")
-                    ):
-                        try:
-                            topk_ids = res[1]
-                            if isinstance(topk_ids, torch.Tensor) and topk_ids.shape[0] >= 1024:
-                                l_idx = int(self._rsi_rr_layer_idx)
-                                num_e = int(self._rsi_rr_num_logical)
-                                n_seen = hist_state["samples"].get(l_idx, 0)
-                                if n_seen < _COLLECT_SAMPLES:
-                                    bc = torch.bincount(topk_ids.reshape(-1).to(torch.int64), minlength=num_e).cpu()
-                                    if l_idx not in hist_state["counts"]:
-                                        hist_state["counts"][l_idx] = bc
-                                        hist_state["perms"][l_idx] = list(self._rsi_rr_perm)
-                                    else:
-                                        hist_state["counts"][l_idx] += bc
-                                    hist_state["samples"][l_idx] = n_seen + 1
-                                    # Once layer 0..39 all reached _COLLECT_SAMPLES, compute LPT & save!
-                                    if len(hist_state["samples"]) >= 40 and all(
-                                        hist_state["samples"].get(i, 0) >= _COLLECT_SAMPLES for i in range(40)
-                                    ):
-                                        hist_state["done"] = True
-                                        import json
+                if not getattr(ACLGraphWrapper.__call__, "_rsi_lpt_wrapped", False):
+                    _orig_acl_call = ACLGraphWrapper.__call__
 
-                                        ep_size = int(self._rsi_rr_ep_size)
-                                        n_layers = max(hist_state["counts"].keys()) + 1
-                                        out_layers = []
-                                        orig_imb, lpt_imb = [], []
-                                        for li in range(n_layers):
-                                            c_new = hist_state["counts"].get(li)
-                                            cur_p = hist_state["perms"].get(li)
-                                            if c_new is None or cur_p is None:
-                                                out_layers.append([k * ep_size + r for r in range(ep_size) for k in range(num_e // ep_size)])
-                                                continue
-                                            # Map counts back to canonical checkpoint expert IDs!
-                                            c_orig = [0] * num_e
-                                            for new_e, cnt in enumerate(c_new.tolist()):
-                                                c_orig[cur_p[new_e]] = cnt
-                                            lpt_p = _compute_lpt_perm(c_orig, ep_size)
-                                            out_layers.append(lpt_p)
-                                            ln = num_e // ep_size
-                                            cur_loads = [sum(c_new[r * ln : (r + 1) * ln].tolist()) for r in range(ep_size)]
-                                            new_loads = [sum(c_orig[e] for e in lpt_p[r * ln : (r + 1) * ln]) for r in range(ep_size)]
-                                            orig_imb.append(max(cur_loads) / max(1, sum(cur_loads) / ep_size))
-                                            lpt_imb.append(max(new_loads) / max(1, sum(new_loads) / ep_size))
-                                        tmp_f = _COLLECT_HIST_FILE + ".tmp"
-                                        with open(tmp_f, "w", encoding="utf-8") as f:
-                                            json.dump({"ep_size": ep_size, "num_experts": num_e, "layers": out_layers}, f)
-                                        os.replace(tmp_f, _COLLECT_HIST_FILE)
-                                        logger.info(
-                                            "[patch_rsi_moe_balanced_ep] SAVED %d-layer LPT EP=%d perm to %s! avg max/mean: %.3fx -> %.3fx",
-                                            len(out_layers),
-                                            ep_size,
-                                            _COLLECT_HIST_FILE,
-                                            sum(orig_imb) / max(1, len(orig_imb)),
-                                            sum(lpt_imb) / max(1, len(lpt_imb)),
-                                        )
-                        except Exception as exc:
-                            logger.warning("[patch_rsi_moe_balanced_ep] Hist collect skipped: %s", exc)
-                            hist_state["done"] = True
-                    return res
+                    def _rsi_acl_call(self_g: Any, *a: Any, **kw: Any):
+                        if _COLLECT_NOW_ACTIVE:
+                            return self_g.runnable(*a, **kw)
+                        return _orig_acl_call(self_g, *a, **kw)
 
-                _rsi_select_collect._rsi_hist_wrapped = True  # type: ignore[attr-defined]
-                RoutedCls._select_experts = _rsi_select_collect  # type: ignore[method-assign]
+                    _rsi_acl_call._rsi_lpt_wrapped = True  # type: ignore[attr-defined]
+                    ACLGraphWrapper.__call__ = _rsi_acl_call  # type: ignore[method-assign]
 
-                # Guarded eager bypass ONLY when /rsi/logs/COLLECT_LPT_NOW exists (1 stat/step, 0 overhead otherwise!)
-                try:
-                    from vllm_ascend.compilation.acl_graph import ACLGraphWrapper
-                    from vllm_ascend.compilation.breakable_aclgraph import BreakableACLGraphWrapper
+                if not getattr(BreakableACLGraphWrapper.__call__, "_rsi_lpt_wrapped", False):
+                    _orig_b_call = BreakableACLGraphWrapper.__call__
 
-                    if not getattr(ACLGraphWrapper.__call__, "_rsi_lpt_wrapped", False):
-                        _orig_acl_call = ACLGraphWrapper.__call__
+                    def _rsi_b_call(self_g: Any, *a: Any, **kw: Any):
+                        if _COLLECT_NOW_ACTIVE:
+                            return self_g.runnable(*a, **kw)
+                        return _orig_b_call(self_g, *a, **kw)
 
-                        def _rsi_acl_call(self_g: Any, *a: Any, **kw: Any):
-                            if _COLLECT_NOW_ACTIVE:
-                                return self_g.runnable(*a, **kw)
-                            return _orig_acl_call(self_g, *a, **kw)
+                    _rsi_b_call._rsi_lpt_wrapped = True  # type: ignore[attr-defined]
+                    BreakableACLGraphWrapper.__call__ = _rsi_b_call  # type: ignore[method-assign]
 
-                        _rsi_acl_call._rsi_lpt_wrapped = True  # type: ignore[attr-defined]
-                        ACLGraphWrapper.__call__ = _rsi_acl_call  # type: ignore[method-assign]
+                _MRCls = getattr(_mr, "NPUModelRunner", None)
+                if _MRCls is not None and hasattr(_MRCls, "execute_model") and not getattr(_MRCls.execute_model, "_rsi_lpt_wrapped", False):
+                    _orig_exec = _MRCls.execute_model
 
-                    if not getattr(BreakableACLGraphWrapper.__call__, "_rsi_lpt_wrapped", False):
-                        _orig_b_call = BreakableACLGraphWrapper.__call__
+                    def _rsi_exec_lpt(self_m: Any, *a: Any, **kw: Any):
+                        global _COLLECT_NOW_ACTIVE
+                        _COLLECT_NOW_ACTIVE = (not _HIST_STATE["done"]) and os.path.exists("/rsi/logs/COLLECT_LPT_NOW")
+                        if _COLLECT_NOW_ACTIVE:
+                            _HIST_STATE["cur_layer"] = 0
+                        return _orig_exec(self_m, *a, **kw)
 
-                        def _rsi_b_call(self_g: Any, *a: Any, **kw: Any):
-                            if _COLLECT_NOW_ACTIVE:
-                                return self_g.runnable(*a, **kw)
-                            return _orig_b_call(self_g, *a, **kw)
-
-                        _rsi_b_call._rsi_lpt_wrapped = True  # type: ignore[attr-defined]
-                        BreakableACLGraphWrapper.__call__ = _rsi_b_call  # type: ignore[method-assign]
-
-                    _MRCls = getattr(_mr, "NPUModelRunner", None)
-                    if _MRCls is not None and hasattr(_MRCls, "execute_model") and not getattr(_MRCls.execute_model, "_rsi_lpt_wrapped", False):
-                        _orig_exec = _MRCls.execute_model
-
-                        def _rsi_exec_lpt(self_m: Any, *a: Any, **kw: Any):
-                            global _COLLECT_NOW_ACTIVE
-                            _COLLECT_NOW_ACTIVE = (not hist_state["done"]) and os.path.exists("/rsi/logs/COLLECT_LPT_NOW")
-                            return _orig_exec(self_m, *a, **kw)
-
-                        _rsi_exec_lpt._rsi_lpt_wrapped = True  # type: ignore[attr-defined]
-                        _MRCls.execute_model = _rsi_exec_lpt  # type: ignore[method-assign]
-                        logger.info("[patch_rsi_moe_balanced_ep] Armed zero-overhead guarded LPT eager-on-flag collector")
-                except Exception as exc:
-                    logger.warning("[patch_rsi_moe_balanced_ep] Could not arm LPT eager-on-flag: %s", exc)
+                    _rsi_exec_lpt._rsi_lpt_wrapped = True  # type: ignore[attr-defined]
+                    _MRCls.execute_model = _rsi_exec_lpt  # type: ignore[method-assign]
+                    logger.info("[patch_rsi_moe_balanced_ep] Armed zero-overhead FULL-SEQ 14.1k LPT eager-on-flag collector")
+            except Exception as exc:
+                logger.warning("[patch_rsi_moe_balanced_ep] Could not arm LPT eager-on-flag: %s", exc)
 
         MRCls = getattr(_mr, "NPUModelRunner", None)
         if MRCls is not None and not getattr(MRCls.load_model, "_rsi_rr_ep_wrapped", False):

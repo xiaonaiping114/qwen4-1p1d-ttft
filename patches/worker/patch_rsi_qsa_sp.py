@@ -55,30 +55,82 @@ _INDEXER_ZIGZAG = os.environ.get("RSI_QSA_INDEXER_ZIGZAG", "0") == "1"
 _INDEXER_DIRECT_PACK = os.environ.get("RSI_QSA_INDEXER_DIRECT_PACK", "1") == "1"
 _MIN_ROWS = int(os.environ.get("RSI_QSA_SP_MIN_ROWS", "1024"))
 _PATCHED = False
+_IN_QSA_NPUGRAPH_CAPTURE = False
+_CAPTURED_LOCAL_COMPACT_CACHE: dict[tuple[str, int, int], torch.Tensor] = {}
+_CAPTURED_COMPACT_FULL_CACHE: dict[tuple[str, int, int], torch.Tensor] = {}
+_CAPTURED_COMPACT_SUB_CACHE: dict[tuple[str, int, int], torch.Tensor] = {}
 _LOCAL_COMPACT_CACHE: dict[tuple[str, int, int], torch.Tensor] = {}
 _COMPACT_FULL_CACHE: dict[tuple[str, int, int], torch.Tensor] = {}
-_COMPACT_TOPK_HANDOFF: dict[int, tuple[int, torch.Tensor]] = {}
+_COMPACT_SUB_CACHE: dict[tuple[str, int, int], torch.Tensor] = {}
+_COMPACT_TOPK_HANDOFF: dict[int, tuple[Any, ...]] = {}
+
+
+def _get_compact_sub(dev: torch.device, local_rows: int, packed_width: int) -> torch.Tensor:
+    key = (str(dev), local_rows, packed_width)
+    buf = _CAPTURED_COMPACT_SUB_CACHE.get(key)
+    if buf is not None:
+        return buf
+    buf = _COMPACT_SUB_CACHE.get(key)
+    if buf is None:
+        if not _IN_QSA_NPUGRAPH_CAPTURE and len(_COMPACT_SUB_CACHE) >= 4:
+            _COMPACT_SUB_CACHE.clear()
+        buf = torch.empty((local_rows, packed_width), dtype=torch.int32, device=dev)
+        if _IN_QSA_NPUGRAPH_CAPTURE:
+            _CAPTURED_COMPACT_SUB_CACHE[key] = buf
+        else:
+            _COMPACT_SUB_CACHE[key] = buf
+    elif _IN_QSA_NPUGRAPH_CAPTURE:
+        _CAPTURED_COMPACT_SUB_CACHE[key] = buf
+    return buf
+
+
+def _balanced_alt_split(num_tokens: int, blk: int) -> tuple[int, int, int, int, int, int]:
+    """Causal-balanced alternating blk-row split (tail0 bias offsets subRank 1's +blk KV shift in [0..2048]!)."""
+    n_pairs = num_tokens // (2 * blk)
+    pair_end = n_pairs * 2 * blk
+    rem = num_tokens - pair_end
+    tail0 = min(blk, rem)
+    tail1 = max(0, rem - blk)
+    len0 = n_pairs * blk + tail0
+    len1 = n_pairs * blk + tail1
+    return n_pairs, pair_end, tail0, tail1, len0, len1
 
 
 def _get_local_compact(dev: torch.device, max_chunk: int, packed_width: int) -> torch.Tensor:
     key = (str(dev), max_chunk, packed_width)
+    buf = _CAPTURED_LOCAL_COMPACT_CACHE.get(key)
+    if buf is not None:
+        return buf
     buf = _LOCAL_COMPACT_CACHE.get(key)
     if buf is None:
-        if len(_LOCAL_COMPACT_CACHE) >= 4:
+        if not _IN_QSA_NPUGRAPH_CAPTURE and len(_LOCAL_COMPACT_CACHE) >= 4:
             _LOCAL_COMPACT_CACHE.clear()
         buf = torch.empty((max_chunk, packed_width), dtype=torch.int32, device=dev)
-        _LOCAL_COMPACT_CACHE[key] = buf
+        if _IN_QSA_NPUGRAPH_CAPTURE:
+            _CAPTURED_LOCAL_COMPACT_CACHE[key] = buf
+        else:
+            _LOCAL_COMPACT_CACHE[key] = buf
+    elif _IN_QSA_NPUGRAPH_CAPTURE:
+        _CAPTURED_LOCAL_COMPACT_CACHE[key] = buf
     return buf
 
 
 def _get_compact_full(dev: torch.device, rows: int, packed_width: int) -> torch.Tensor:
     key = (str(dev), rows, packed_width)
+    buf = _CAPTURED_COMPACT_FULL_CACHE.get(key)
+    if buf is not None:
+        return buf
     buf = _COMPACT_FULL_CACHE.get(key)
     if buf is None:
-        if len(_COMPACT_FULL_CACHE) >= 4:
+        if not _IN_QSA_NPUGRAPH_CAPTURE and len(_COMPACT_FULL_CACHE) >= 4:
             _COMPACT_FULL_CACHE.clear()
         buf = torch.empty((rows, packed_width), dtype=torch.int32, device=dev)
-        _COMPACT_FULL_CACHE[key] = buf
+        if _IN_QSA_NPUGRAPH_CAPTURE:
+            _CAPTURED_COMPACT_FULL_CACHE[key] = buf
+        else:
+            _COMPACT_FULL_CACHE[key] = buf
+    elif _IN_QSA_NPUGRAPH_CAPTURE:
+        _CAPTURED_COMPACT_FULL_CACHE[key] = buf
     return buf
 
 
@@ -94,11 +146,12 @@ def _is_single_req_fresh_prefill(
     """
     if num_tokens < _MIN_ROWS:
         return False
-    try:
-        if torch.npu.is_current_stream_capturing():
-            return False
-    except Exception:
-        pass
+    if not _IN_QSA_NPUGRAPH_CAPTURE:
+        try:
+            if torch.npu.is_current_stream_capturing():
+                return False
+        except Exception:
+            pass
     max_q = getattr(attn_metadata, "max_query_len", None)
     if max_q is None or int(max_q) != num_tokens:
         return False
@@ -479,8 +532,39 @@ def _install_indexer_sp() -> None:
                     seg1_lens = [seg[r + 1] - seg[r] for r in range(ws)]
                     seg2_starts = [seg[n_seg - 1 - r] for r in range(ws)]
                     seg2_lens = [seg[n_seg - r] - seg[n_seg - 1 - r] for r in range(ws)]
-                    # When Query-SP is active on the same single-req fresh prefill, scatter into
-                    # contiguous (rows, packed_width) -> flat 1D P2P fast path + contiguous Query-SP read!
+                    # When Query-SP alt-block is active on the same single-req fresh prefill, scatter ONLY
+                    # mySubRank's rows directly into compact_sub -> 50% less HBM write + ZERO 10x ViewCopy!
+                    qsp_blk = _QUERY_SP_ALT_BLOCK
+                    if (
+                        _QUERY_SP
+                        and qsp_blk >= 8
+                        and (qsp_blk % 8 == 0)
+                        and rows >= 2 * qsp_blk
+                        and hasattr(torch.ops.rsi_ascendc, "p2p_hccs_allgather_i32_as_i16_zigzag_sub_out")
+                    ):
+                        _, _, _, _, l0_qsp, l1_qsp = _balanced_alt_split(rows, qsp_blk)
+                        sub_rows = l0_qsp if (rank % 2 == 0) else l1_qsp
+                        compact_sub = _get_compact_sub(query.device, sub_rows, packed_width)
+                        torch.ops.rsi_ascendc.p2p_hccs_allgather_i32_as_i16_zigzag_sub_out(
+                            local_compact,
+                            compact_sub,
+                            seg1_starts,
+                            seg1_lens,
+                            seg2_starts,
+                            seg2_lens,
+                            int(qsp_blk),
+                            int(rows),
+                        )
+                        _COMPACT_TOPK_HANDOFF[out.data_ptr()] = ("sub", rows, qsp_blk, compact_sub)
+                        if not getattr(_rsi_indexer_select, "_logged_p2p_i16", False):
+                            _rsi_indexer_select._logged_p2p_i16 = True  # type: ignore[attr-defined]
+                            logger.info(
+                                "[patch_rsi_qsa_sp] HIT V2.10 Half-Traffic Direct-to-compact_sub P2P HCCS i32->i16 Zig-Zag! shape=%s compact_sub=%s blk=%d (ZERO ViewCopy!)",
+                                tuple(local_compact.shape),
+                                tuple(compact_sub.shape),
+                                qsp_blk,
+                            )
+                        return out
                     if _QUERY_SP and out.shape[1] > packed_width:
                         compact_full = _get_compact_full(query.device, rows, packed_width)
                         torch.ops.rsi_ascendc.p2p_hccs_allgather_i32_as_i16_zigzag_out(
@@ -491,7 +575,7 @@ def _install_indexer_sp() -> None:
                             seg2_starts,
                             seg2_lens,
                         )
-                        _COMPACT_TOPK_HANDOFF[out.data_ptr()] = (rows, compact_full)
+                        _COMPACT_TOPK_HANDOFF[out.data_ptr()] = ("full", rows, compact_full)
                         if not getattr(_rsi_indexer_select, "_logged_p2p_i16", False):
                             _rsi_indexer_select._logged_p2p_i16 = True  # type: ignore[attr-defined]
                             logger.info(
@@ -826,13 +910,7 @@ def _install_query_sp() -> None:
             use_alt = blk >= 8 and (blk % 8 == 0) and num_tokens >= 2 * blk
 
             if use_alt:
-                n_pairs = num_tokens // (2 * blk)
-                pair_end = n_pairs * 2 * blk
-                rem = num_tokens - pair_end
-                tail0 = min(blk, rem)
-                tail1 = max(0, rem - blk)
-                len0 = n_pairs * blk + tail0
-                len1 = n_pairs * blk + tail1
+                n_pairs, pair_end, tail0, tail1, len0, len1 = _balanced_alt_split(num_tokens, blk)
                 chunk = ((max(len0, len1) + 7) // 8) * 8
                 local_rows = len0 if sub_rank == 0 else len1
             else:
@@ -911,22 +989,32 @@ def _install_query_sp() -> None:
             selected_indices = layer.topk_indices_buffer[:num_tokens]
             packed_width = layer.indexer.token_topk // layer.indexer.compress_ratio + layer.indexer.compress_ratio - 1
             handoff = _COMPACT_TOPK_HANDOFF.pop(layer.topk_indices_buffer.data_ptr(), None)
-            if handoff is not None and handoff[0] == num_tokens and handoff[1].shape == (num_tokens, packed_width):
-                selected_compact = handoff[1]
+            if (
+                handoff is not None
+                and handoff[0] == "sub"
+                and use_alt
+                and handoff[1] == num_tokens
+                and handoff[2] == blk
+                and handoff[3].shape == (local_rows, packed_width)
+            ):
+                compact_sub = handoff[3]
             else:
-                selected_compact = selected_indices[:, :packed_width]
-            if use_alt:
-                compact_sub = torch.empty((local_rows, packed_width), dtype=selected_compact.dtype, device=selected_compact.device)
-                half_pairs = n_pairs * blk
-                compact_sub[:half_pairs].copy_(
-                    selected_compact[:pair_end].view(n_pairs, 2, blk, packed_width)[:, sub_rank].reshape(half_pairs, packed_width)
-                )
-                if sub_rank == 0 and tail0 > 0:
-                    compact_sub[half_pairs:len0].copy_(selected_compact[pair_end : pair_end + tail0])
-                elif sub_rank == 1 and tail1 > 0:
-                    compact_sub[half_pairs:len1].copy_(selected_compact[pair_end + tail0 : num_tokens])
-            else:
-                compact_sub = selected_compact[start:end].contiguous()
+                if handoff is not None and handoff[0] == "full" and handoff[1] == num_tokens and handoff[2].shape == (num_tokens, packed_width):
+                    selected_compact = handoff[2]
+                else:
+                    selected_compact = selected_indices[:, :packed_width]
+                if use_alt:
+                    compact_sub = torch.empty((local_rows, packed_width), dtype=selected_compact.dtype, device=selected_compact.device)
+                    half_pairs = n_pairs * blk
+                    compact_sub[:half_pairs].copy_(
+                        selected_compact[:pair_end].view(n_pairs, 2, blk, packed_width)[:, sub_rank].reshape(half_pairs, packed_width)
+                    )
+                    if sub_rank == 0 and tail0 > 0:
+                        compact_sub[half_pairs:len0].copy_(selected_compact[pair_end : pair_end + tail0])
+                    elif sub_rank == 1 and tail1 > 0:
+                        compact_sub[half_pairs:len1].copy_(selected_compact[pair_end + tail0 : num_tokens])
+                else:
+                    compact_sub = selected_compact[start:end].contiguous()
 
             key_cache, value_cache = kv_cache
             key_cache = canonicalize_singleton_dim_strides(key_cache)

@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "ops.h"
+#include "rsi_async_dispatch.h"
 
 extern void launch_rsi_p2p_hccs_allgather_bytes(
     uint32_t blockDim,
@@ -244,7 +245,9 @@ extern void launch_rsi_p2p_hccs_allgather_i32_as_i16_zigzag(
     uint32_t packedWidth,
     uint32_t outCols,
     uint32_t myRank,
-    uint32_t worldSize);
+    uint32_t worldSize,
+    uint32_t subBlk,
+    uint32_t totalRows);
 
 extern void launch_rsi_gdn_bsnd_to_bnsd_5(
     uint32_t blockDim, void* stream,
@@ -337,6 +340,26 @@ void launch_rsi_gdn_o_bnsd_gated_rmsnorm_quant(
     uint32_t totalT, uint32_t tPad, uint32_t obSeqLen,
     uint32_t packedStride, uint32_t zColOff, uint32_t hv, uint32_t headDim,
     float eps, uint32_t actId, uint32_t wIsFp32);
+
+extern void launch_rsi_p2p_hccs_rs_hc_combine_norm_int8(
+    uint32_t blockDim, void* stream,
+    void* xFullBf16Addr, void* sharedAddAddr, void* residualAddr,
+    void* injectionAddr, void* gammaPlus1Fp32Addr,
+    void* combOutAddr, void* normQOutAddr, void* normScaleOutAddr,
+    uint64_t bufAddr0, uint64_t bufAddr1, uint64_t bufAddr2, uint64_t bufAddr3,
+    uint64_t flagAddr0, uint64_t flagAddr1, uint64_t flagAddr2, uint64_t flagAddr3,
+    uint64_t slotBytes, uint32_t localRows, float eps,
+    uint32_t weightShared, uint32_t hasSharedAdd, uint32_t injIsBf16,
+    uint32_t myRank, uint32_t worldSize);
+
+extern void launch_rsi_p2p_hccs_hc_gate_mix_ag_from_int8(
+    uint32_t blockDim, void* stream,
+    void* normQInAddr, void* normScaleInAddr, void* gateInAddr,
+    void* outQAddr, void* outScaleAddr,
+    uint64_t bufAddr0, uint64_t bufAddr1, uint64_t bufAddr2, uint64_t bufAddr3,
+    uint64_t flagAddr0, uint64_t flagAddr1, uint64_t flagAddr2, uint64_t flagAddr3,
+    uint64_t slotBytes, uint32_t localRows,
+    uint32_t myRank, uint32_t worldSize);
 
 namespace rsi_ascendc {
 
@@ -497,9 +520,9 @@ at::Tensor p2p_hccs_allgather_bytes_torch(const at::Tensor& src) {
     outSizes[0] *= static_cast<int64_t>(st.worldSize);
     at::Tensor dst = at::empty(outSizes, src.options());
 
-    auto aclStream = c10_npu::getCurrentNPUStream().stream(true);
-    launch_rsi_p2p_hccs_allgather_bytes(
-        48U, aclStream,
+    rsi_launch_async(
+        "launch_rsi_p2p_hccs_allgather_bytes", launch_rsi_p2p_hccs_allgather_bytes,
+        48U,
         src.data_ptr(), dst.data_ptr(),
         st.peerBase[0], st.peerBase[1], st.peerBase[2], st.peerBase[3],
         st.peerFlag[0], st.peerFlag[1], st.peerFlag[2], st.peerFlag[3],
@@ -525,9 +548,9 @@ at::Tensor p2p_hccs_allgather_int8_dequant_torch(const at::Tensor& x_bf16) {
     at::Tensor out = at::empty({localRows * static_cast<int64_t>(st.worldSize), cols}, xC.options());
     if (localRows == 0) return out;
 
-    auto aclStream = c10_npu::getCurrentNPUStream().stream(true);
-    launch_rsi_p2p_hccs_allgather_int8_dequant(
-        48U, aclStream,
+    rsi_launch_async(
+        "launch_rsi_p2p_hccs_allgather_int8_dequant", launch_rsi_p2p_hccs_allgather_int8_dequant,
+        48U,
         xC.data_ptr(), out.data_ptr(),
         st.peerBase[0], st.peerBase[1], st.peerBase[2], st.peerBase[3],
         st.peerFlag[0], st.peerFlag[1], st.peerFlag[2], st.peerFlag[3],
@@ -554,9 +577,9 @@ at::Tensor p2p_hccs_reducescatter_int8_torch(const at::Tensor& x_full_bf16) {
     at::Tensor out = at::empty({localRows, cols}, xC.options());
     if (localRows == 0) return out;
 
-    auto aclStream = c10_npu::getCurrentNPUStream().stream(true);
-    launch_rsi_p2p_hccs_reducescatter_int8(
-        48U, aclStream,
+    rsi_launch_async(
+        "launch_rsi_p2p_hccs_reducescatter_int8", launch_rsi_p2p_hccs_reducescatter_int8,
+        48U,
         xC.data_ptr(), out.data_ptr(),
         st.peerBase[0], st.peerBase[1], st.peerBase[2], st.peerBase[3],
         st.peerFlag[0], st.peerFlag[1], st.peerFlag[2], st.peerFlag[3],
@@ -603,9 +626,9 @@ std::tuple<at::Tensor, at::Tensor> p2p_hccs_rs_hc_combine_norm_torch(
     at::Tensor normOut = at::empty_like(rC);
     if (localRows == 0) return {combOut, normOut};
 
-    auto aclStream = c10_npu::getCurrentNPUStream().stream(true);
-    launch_rsi_p2p_hccs_rs_hc_combine_norm(
-        48U, aclStream,
+    rsi_launch_async(
+        "launch_rsi_p2p_hccs_rs_hc_combine_norm", launch_rsi_p2p_hccs_rs_hc_combine_norm,
+        48U,
         xC.data_ptr(), rC.data_ptr(), injF.data_ptr(), gF.data_ptr(),
         combOut.data_ptr(), normOut.data_ptr(),
         st.peerBase[0], st.peerBase[1], st.peerBase[2], st.peerBase[3],
@@ -650,9 +673,9 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> p2p_hccs_moe_preag_to
     at::Tensor outId = at::empty({fullRows, topk}, xC.options().dtype(at::kInt));
     if (localRows == 0) return {outQ, outScale, outW, outId};
 
-    auto aclStream = c10_npu::getCurrentNPUStream().stream(true);
-    launch_rsi_p2p_hccs_moe_preag(
-        48U, aclStream,
+    rsi_launch_async(
+        "launch_rsi_p2p_hccs_moe_preag", launch_rsi_p2p_hccs_moe_preag,
+        48U,
         xC.data_ptr(), wC.data_ptr(), idC.data_ptr(),
         outQ.data_ptr(), outScale.data_ptr(), outW.data_ptr(), outId.data_ptr(),
         st.peerBase[0], st.peerBase[1], st.peerBase[2], st.peerBase[3],
@@ -680,9 +703,9 @@ std::tuple<at::Tensor, at::Tensor> p2p_hccs_allgather_int8_quant_torch(const at:
     at::Tensor outScale = at::empty({fullRows}, xC.options().dtype(at::kFloat));
     if (localRows == 0) return {outQ, outScale};
 
-    auto aclStream = c10_npu::getCurrentNPUStream().stream(true);
-    launch_rsi_p2p_hccs_allgather_int8_quant(
-        48U, aclStream,
+    rsi_launch_async(
+        "launch_rsi_p2p_hccs_allgather_int8_quant", launch_rsi_p2p_hccs_allgather_int8_quant,
+        48U,
         xC.data_ptr(), outQ.data_ptr(), outScale.data_ptr(),
         st.peerBase[0], st.peerBase[1], st.peerBase[2], st.peerBase[3],
         st.peerFlag[0], st.peerFlag[1], st.peerFlag[2], st.peerFlag[3],
@@ -699,9 +722,9 @@ void p2p_hccs_allgather_int8_quant_out_torch(const at::Tensor& x_bf16, at::Tenso
     int64_t localRows = xC.size(0);
     int64_t cols = xC.size(1);
     if (localRows == 0) return;
-    auto aclStream = c10_npu::getCurrentNPUStream().stream(true);
-    launch_rsi_p2p_hccs_allgather_int8_quant(
-        48U, aclStream,
+    rsi_launch_async(
+        "launch_rsi_p2p_hccs_allgather_int8_quant", launch_rsi_p2p_hccs_allgather_int8_quant,
+        48U,
         xC.data_ptr(), out_q.data_ptr(), out_scale.data_ptr(),
         st.peerBase[0], st.peerBase[1], st.peerBase[2], st.peerBase[3],
         st.peerFlag[0], st.peerFlag[1], st.peerFlag[2], st.peerFlag[3],
@@ -718,9 +741,9 @@ void p2p_hccs_reducescatter_int8_out_torch(const at::Tensor& x_full_bf16, at::Te
     int64_t cols = xC.size(1);
     int64_t localRows = fullRows / static_cast<int64_t>(st.worldSize);
     if (localRows == 0) return;
-    auto aclStream = c10_npu::getCurrentNPUStream().stream(true);
-    launch_rsi_p2p_hccs_reducescatter_int8(
-        48U, aclStream,
+    rsi_launch_async(
+        "launch_rsi_p2p_hccs_reducescatter_int8", launch_rsi_p2p_hccs_reducescatter_int8,
+        48U,
         xC.data_ptr(), out_bf16.data_ptr(),
         st.peerBase[0], st.peerBase[1], st.peerBase[2], st.peerBase[3],
         st.peerFlag[0], st.peerFlag[1], st.peerFlag[2], st.peerFlag[3],
@@ -753,9 +776,9 @@ void p2p_hccs_rs_hc_combine_norm_out_torch(
     int64_t localRows = fullRows / static_cast<int64_t>(st.worldSize);
     if (localRows == 0) return;
     uint32_t weightShared = (gF.numel() == cols) ? 1U : 0U;
-    auto aclStream = c10_npu::getCurrentNPUStream().stream(true);
-    launch_rsi_p2p_hccs_rs_hc_combine_norm(
-        48U, aclStream,
+    rsi_launch_async(
+        "launch_rsi_p2p_hccs_rs_hc_combine_norm", launch_rsi_p2p_hccs_rs_hc_combine_norm,
+        48U,
         xC.data_ptr(), rC.data_ptr(), injF.data_ptr(), gF.data_ptr(),
         comb_out.data_ptr(), norm_out.data_ptr(),
         st.peerBase[0], st.peerBase[1], st.peerBase[2], st.peerBase[3],
@@ -787,9 +810,9 @@ void p2p_hccs_moe_preag_out_torch(
     int64_t cols = xC.size(1);
     int64_t topk = wC.size(1);
     if (localRows == 0) return;
-    auto aclStream = c10_npu::getCurrentNPUStream().stream(true);
-    launch_rsi_p2p_hccs_moe_preag(
-        48U, aclStream,
+    rsi_launch_async(
+        "launch_rsi_p2p_hccs_moe_preag", launch_rsi_p2p_hccs_moe_preag,
+        48U,
         xC.data_ptr(), wC.data_ptr(), idC.data_ptr(),
         out_q.data_ptr(), out_scale.data_ptr(), out_w.data_ptr(), out_id.data_ptr(),
         st.peerBase[0], st.peerBase[1], st.peerBase[2], st.peerBase[3],
@@ -826,9 +849,9 @@ at::Tensor p2p_hccs_pair_qsp_pre_torch(const at::Tensor& q_live, int64_t blk) {
     if (numTokens == 0U || localRows == 0U) return out;
 
     uint32_t partner = st.myRank ^ 1U;
-    auto aclStream = c10_npu::getCurrentNPUStream().stream(true);
-    launch_rsi_p2p_pair_qsp_pre(
-        48U, aclStream,
+    rsi_launch_async(
+        "launch_rsi_p2p_pair_qsp_pre", launch_rsi_p2p_pair_qsp_pre,
+        48U,
         qC.data_ptr(), out.data_ptr(),
         st.peerBase[st.myRank], st.peerBase[partner],
         st.peerFlag[st.myRank], st.peerFlag[partner],
@@ -853,9 +876,9 @@ void p2p_hccs_pair_qsp_post_out_torch(const at::Tensor& out_local, at::Tensor& o
     if (numTokens == 0U) return;
 
     uint32_t partner = st.myRank ^ 1U;
-    auto aclStream = c10_npu::getCurrentNPUStream().stream(true);
-    launch_rsi_p2p_pair_qsp_post(
-        48U, aclStream,
+    rsi_launch_async(
+        "launch_rsi_p2p_pair_qsp_post", launch_rsi_p2p_pair_qsp_post,
+        48U,
         lC.data_ptr(), out_global.data_ptr(),
         st.peerBase[st.myRank], st.peerBase[partner],
         st.peerFlag[st.myRank], st.peerFlag[partner],
@@ -888,9 +911,9 @@ void p2p_hccs_rs_add_hc_combine_norm_out_torch(
     int64_t localRows = fullRows / static_cast<int64_t>(st.worldSize);
     if (localRows == 0) return;
     uint32_t weightShared = (gF.numel() == cols) ? 1U : 0U;
-    auto aclStream = c10_npu::getCurrentNPUStream().stream(true);
-    launch_rsi_p2p_hccs_rs_add_hc_combine_norm(
-        48U, aclStream,
+    rsi_launch_async(
+        "launch_rsi_p2p_hccs_rs_add_hc_combine_norm", launch_rsi_p2p_hccs_rs_add_hc_combine_norm,
+        48U,
         xC.data_ptr(), sC.data_ptr(), rC.data_ptr(), injF.data_ptr(), gF.data_ptr(),
         comb_out.data_ptr(), norm_out.data_ptr(),
         st.peerBase[0], st.peerBase[1], st.peerBase[2], st.peerBase[3],
@@ -898,6 +921,73 @@ void p2p_hccs_rs_add_hc_combine_norm_out_torch(
         st.slotBytes,
         static_cast<uint32_t>(localRows), static_cast<uint32_t>(hc_count), static_cast<uint32_t>(cols),
         static_cast<float>(eps), weightShared,
+        st.myRank, st.worldSize);
+}
+
+
+void p2p_hccs_rs_hc_combine_norm_int8_out_torch(
+    const at::Tensor& x_full_bf16,
+    const at::Tensor& shared_add_bf16,
+    const at::Tensor& residual,
+    const at::Tensor& injection,
+    const at::Tensor& gamma_plus_1,
+    at::Tensor& comb_out,
+    at::Tensor& norm_q_out,
+    at::Tensor& norm_scale_out,
+    double eps,
+    int64_t hc_count,
+    bool has_shared_add) {
+    auto& st = get_p2p_state();
+    TORCH_CHECK(st.peersReady, "p2p_hccs not initialized");
+    TORCH_CHECK(hc_count == 4 && x_full_bf16.size(1) == 2048, "rs_hc_combine_norm_int8 expects hc=4, cols=2048");
+    at::Tensor xC = x_full_bf16.is_contiguous() ? x_full_bf16 : x_full_bf16.contiguous();
+    at::Tensor sC = has_shared_add ? (shared_add_bf16.is_contiguous() ? shared_add_bf16 : shared_add_bf16.contiguous()) : xC;
+    at::Tensor rC = residual.is_contiguous() ? residual : residual.contiguous();
+    uint32_t injIsBf16 = (injection.scalar_type() == at::kBFloat16) ? 1U : 0U;
+    at::Tensor injC = (injIsBf16 || injection.scalar_type() == at::kFloat)
+                          ? (injection.is_contiguous() ? injection : injection.contiguous())
+                          : injection.to(at::kFloat).contiguous();
+    if (injC.scalar_type() == at::kFloat) injIsBf16 = 0U;
+    at::Tensor gF = (gamma_plus_1.scalar_type() == at::kFloat && gamma_plus_1.is_contiguous())
+                        ? gamma_plus_1
+                        : gamma_plus_1.to(at::kFloat).contiguous();
+    int64_t localRows = xC.size(0) / static_cast<int64_t>(st.worldSize);
+    if (localRows == 0) return;
+    uint32_t weightShared = (gF.numel() == 2048) ? 1U : 0U;
+    rsi_launch_async(
+        "launch_rsi_p2p_hccs_rs_hc_combine_norm_int8", launch_rsi_p2p_hccs_rs_hc_combine_norm_int8,
+        48U,
+        xC.data_ptr(), sC.data_ptr(), rC.data_ptr(), injC.data_ptr(), gF.data_ptr(),
+        comb_out.data_ptr(), norm_q_out.data_ptr(), norm_scale_out.data_ptr(),
+        st.peerBase[0], st.peerBase[1], st.peerBase[2], st.peerBase[3],
+        st.peerFlag[0], st.peerFlag[1], st.peerFlag[2], st.peerFlag[3],
+        st.slotBytes, static_cast<uint32_t>(localRows), static_cast<float>(eps),
+        weightShared, has_shared_add ? 1U : 0U, injIsBf16,
+        st.myRank, st.worldSize);
+}
+
+void p2p_hccs_hc_gate_mix_ag_from_int8_out_torch(
+    const at::Tensor& norm_q,
+    const at::Tensor& norm_scale,
+    const at::Tensor& gate_bf16,
+    at::Tensor& out_q,
+    at::Tensor& out_scale,
+    int64_t hc_count) {
+    auto& st = get_p2p_state();
+    TORCH_CHECK(st.peersReady, "p2p_hccs not initialized");
+    TORCH_CHECK(hc_count == 4 && norm_q.size(1) == 8192, "hc_gate_mix_ag_from_int8 expects hc=4, cols=8192");
+    at::Tensor nqC = norm_q.is_contiguous() ? norm_q : norm_q.contiguous();
+    at::Tensor nsC = norm_scale.is_contiguous() ? norm_scale : norm_scale.contiguous();
+    at::Tensor gC = gate_bf16.is_contiguous() ? gate_bf16 : gate_bf16.contiguous();
+    int64_t localRows = nqC.size(0);
+    if (localRows == 0) return;
+    rsi_launch_async(
+        "launch_rsi_p2p_hccs_hc_gate_mix_ag_from_int8", launch_rsi_p2p_hccs_hc_gate_mix_ag_from_int8,
+        48U,
+        nqC.data_ptr(), nsC.data_ptr(), gC.data_ptr(), out_q.data_ptr(), out_scale.data_ptr(),
+        st.peerBase[0], st.peerBase[1], st.peerBase[2], st.peerBase[3],
+        st.peerFlag[0], st.peerFlag[1], st.peerFlag[2], st.peerFlag[3],
+        st.slotBytes, static_cast<uint32_t>(localRows),
         st.myRank, st.worldSize);
 }
 
@@ -914,9 +1004,9 @@ void p2p_hccs_hc_gate_mix_ag_int8_quant_out_torch(
     int64_t localRows = nC.size(0);
     int64_t cols = nC.size(1) / hc_count;
     if (localRows == 0) return;
-    auto aclStream = c10_npu::getCurrentNPUStream().stream(true);
-    launch_rsi_p2p_hccs_hc_gate_mix_ag_int8_quant(
-        48U, aclStream,
+    rsi_launch_async(
+        "launch_rsi_p2p_hccs_hc_gate_mix_ag_int8_quant", launch_rsi_p2p_hccs_hc_gate_mix_ag_int8_quant,
+        48U,
         nC.data_ptr(), gC.data_ptr(), out_q.data_ptr(), out_scale.data_ptr(),
         st.peerBase[0], st.peerBase[1], st.peerBase[2], st.peerBase[3],
         st.peerFlag[0], st.peerFlag[1], st.peerFlag[2], st.peerFlag[3],
@@ -950,9 +1040,9 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor> gdn_bsnd_
     if (T == 0) return {qOut, kOut, vOut, gOut, bOut};
     uint32_t gIsFp32 = (gC.scalar_type() == at::kFloat) ? 1U : 0U;
     uint32_t bIsFp32 = (bC.scalar_type() == at::kFloat) ? 1U : 0U;
-    auto aclStream = c10_npu::getCurrentNPUStream().stream(true);
-    launch_rsi_gdn_bsnd_to_bnsd_5(
-        48U, aclStream,
+    rsi_launch_async(
+        "launch_rsi_gdn_bsnd_to_bnsd_5", launch_rsi_gdn_bsnd_to_bnsd_5,
+        48U,
         qC.data_ptr(), kC.data_ptr(), vC.data_ptr(), gC.data_ptr(), bC.data_ptr(),
         qOut.data_ptr(), kOut.data_ptr(), vOut.data_ptr(), gOut.data_ptr(), bOut.data_ptr(),
         static_cast<uint32_t>(T), static_cast<uint32_t>(Hk), static_cast<uint32_t>(Hv),
@@ -983,9 +1073,9 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor> gdn_p2_pa
     at::Tensor uOut = at::empty({1, Hv, tOut, D}, uC.options());
     at::Tensor gOut = at::empty({1, Hv, tOut}, gC.options());
     if (T == 0) return {qOut, kOut, wOut, uOut, gOut};
-    auto aclStream = c10_npu::getCurrentNPUStream().stream(true);
-    launch_rsi_gdn_p2_pack_5(
-        48U, aclStream,
+    rsi_launch_async(
+        "launch_rsi_gdn_p2_pack_5", launch_rsi_gdn_p2_pack_5,
+        48U,
         qC.data_ptr(), kC.data_ptr(), wC.data_ptr(), uC.data_ptr(), gC.data_ptr(),
         qOut.data_ptr(), kOut.data_ptr(), wOut.data_ptr(), uOut.data_ptr(), gOut.data_ptr(),
         static_cast<uint32_t>(T), static_cast<uint32_t>(t1),
@@ -1000,9 +1090,9 @@ at::Tensor gdn_o_bnsd_to_bsnd_torch(const at::Tensor& o3, int64_t total_t) {
     int64_t D = oC.size(3);
     at::Tensor out = at::empty({1, total_t, Hv, D}, oC.options());
     if (total_t == 0) return out;
-    auto aclStream = c10_npu::getCurrentNPUStream().stream(true);
-    launch_rsi_gdn_o_bnsd_to_bsnd(
-        48U, aclStream,
+    rsi_launch_async(
+        "launch_rsi_gdn_o_bnsd_to_bsnd", launch_rsi_gdn_o_bnsd_to_bsnd,
+        48U,
         oC.data_ptr(), out.data_ptr(),
         static_cast<uint32_t>(total_t), static_cast<uint32_t>(Tout),
         static_cast<uint32_t>(Hv), static_cast<uint32_t>(D));
@@ -1043,9 +1133,9 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor> gdn_proj_
     at::Tensor gOut = at::empty({1, hv, T}, optsFp32);
     at::Tensor bOut = at::empty({1, hv, T}, optsBf16);
     if (T == 0) return {qOut, kOut, vOut, gOut, bOut};
-    auto aclStream = c10_npu::getCurrentNPUStream().stream(true);
-    launch_rsi_gdn_proj_conv_silu_gating_bnsd(
-        48U, aclStream,
+    rsi_launch_async(
+        "launch_rsi_gdn_proj_conv_silu_gating_bnsd", launch_rsi_gdn_proj_conv_silu_gating_bnsd,
+        48U,
         pC.data_ptr(), wC.data_ptr(), bC.data_ptr(), aC.data_ptr(), dtC.data_ptr(), iC.data_ptr(),
         qOut.data_ptr(), kOut.data_ptr(), vOut.data_ptr(), gOut.data_ptr(), bOut.data_ptr(),
         static_cast<uint32_t>(T), static_cast<uint32_t>(totalCols), static_cast<uint32_t>(qkvz_cols),
@@ -1074,9 +1164,9 @@ void gdn_o_bnsd_gated_rmsnorm_quant_out_torch(
     int64_t packedStride = pC.size(1);
     if (tPad == 0) return;
     uint32_t wIsFp32 = (wC.scalar_type() == at::kFloat) ? 1U : 0U;
-    auto aclStream = c10_npu::getCurrentNPUStream().stream(true);
-    launch_rsi_gdn_o_bnsd_gated_rmsnorm_quant(
-        48U, aclStream,
+    rsi_launch_async(
+        "launch_rsi_gdn_o_bnsd_gated_rmsnorm_quant", launch_rsi_gdn_o_bnsd_gated_rmsnorm_quant,
+        48U,
         obC.data_ptr(), pC.data_ptr(), wC.data_ptr(), out_q.data_ptr(), out_s.data_ptr(),
         static_cast<uint32_t>(total_t), static_cast<uint32_t>(tPad), static_cast<uint32_t>(obSeqLen),
         static_cast<uint32_t>(packedStride), static_cast<uint32_t>(z_col_off),
@@ -1115,9 +1205,9 @@ void gdn_proj_conv_silu_gating_bnsd_out_torch(
     int64_t T = pC.size(0);
     int64_t totalCols = pC.size(1);
     if (T == 0) return;
-    auto aclStream = c10_npu::getCurrentNPUStream().stream(true);
-    launch_rsi_gdn_proj_conv_silu_gating_bnsd(
-        48U, aclStream,
+    rsi_launch_async(
+        "launch_rsi_gdn_proj_conv_silu_gating_bnsd", launch_rsi_gdn_proj_conv_silu_gating_bnsd,
+        48U,
         pC.data_ptr(), wC.data_ptr(), bC.data_ptr(), aC.data_ptr(), dtC.data_ptr(), iC.data_ptr(),
         q_out.data_ptr(), k_out.data_ptr(), v_out.data_ptr(), g_out.data_ptr(), b_out.data_ptr(),
         static_cast<uint32_t>(T), static_cast<uint32_t>(totalCols), static_cast<uint32_t>(qkvz_cols),
@@ -1147,9 +1237,9 @@ void gdn_p2_pack_5_out_torch(
     int64_t D = qC.size(3);
     int64_t Hv = wC.size(1);
     if (T == 0) return;
-    auto aclStream = c10_npu::getCurrentNPUStream().stream(true);
-    launch_rsi_gdn_p2_pack_5(
-        48U, aclStream,
+    rsi_launch_async(
+        "launch_rsi_gdn_p2_pack_5", launch_rsi_gdn_p2_pack_5,
+        48U,
         qC.data_ptr(), kC.data_ptr(), wC.data_ptr(), uC.data_ptr(), gC.data_ptr(),
         q_out.data_ptr(), k_out.data_ptr(), w_out.data_ptr(), u_out.data_ptr(), g_out.data_ptr(),
         static_cast<uint32_t>(T), static_cast<uint32_t>(t1),
@@ -1184,16 +1274,59 @@ void p2p_hccs_allgather_i32_as_i16_zigzag_out_torch(
         seg2[r] = (static_cast<uint64_t>(static_cast<uint32_t>(seg2_starts[r]))) |
                   (static_cast<uint64_t>(static_cast<uint32_t>(seg2_lens[r])) << 32);
     }
-    auto aclStream = c10_npu::getCurrentNPUStream().stream(true);
-    launch_rsi_p2p_hccs_allgather_i32_as_i16_zigzag(
-        48U, aclStream,
+    rsi_launch_async(
+        "launch_rsi_p2p_hccs_allgather_i32_as_i16_zigzag", launch_rsi_p2p_hccs_allgather_i32_as_i16_zigzag,
+        48U,
         lcC.data_ptr(), out.data_ptr(),
         st.peerBase[0], st.peerBase[1], st.peerBase[2], st.peerBase[3],
         st.peerFlag[0], st.peerFlag[1], st.peerFlag[2], st.peerFlag[3],
         st.slotBytes,
         seg1[0], seg1[1], seg1[2], seg1[3],
         seg2[0], seg2[1], seg2[2], seg2[3],
-        slotStrideElems, packedWidth, outCols, st.myRank, st.worldSize);
+        slotStrideElems, packedWidth, outCols, st.myRank, st.worldSize, 0U, 0U);
+}
+
+void p2p_hccs_allgather_i32_as_i16_zigzag_sub_out_torch(
+    const at::Tensor& local_compact,
+    at::Tensor& compact_sub,
+    const std::vector<int64_t>& seg1_starts,
+    const std::vector<int64_t>& seg1_lens,
+    const std::vector<int64_t>& seg2_starts,
+    const std::vector<int64_t>& seg2_lens,
+    int64_t blk,
+    int64_t total_rows) {
+    auto& st = get_p2p_state();
+    TORCH_CHECK(st.peersReady && st.worldSize == 4, "P2P HCCS not initialized for worldSize=4");
+    at::Tensor lcC = local_compact.is_contiguous() ? local_compact : local_compact.contiguous();
+    TORCH_CHECK(lcC.scalar_type() == at::kInt && compact_sub.scalar_type() == at::kInt, "i32_as_i16_zigzag_sub requires int32");
+    TORCH_CHECK(compact_sub.is_contiguous() && lcC.dim() == 2 && compact_sub.dim() == 2, "2D contiguous tensors required");
+    const uint32_t maxChunk = static_cast<uint32_t>(lcC.size(0));
+    const uint32_t packedWidth = static_cast<uint32_t>(lcC.size(1));
+    const uint32_t outCols = static_cast<uint32_t>(compact_sub.size(1));
+    TORCH_CHECK(outCols == packedWidth && packedWidth <= 4096U && blk >= 8 && (blk % 8) == 0 && total_rows > 0, "invalid zigzag_sub args");
+    TORCH_CHECK(seg1_starts.size() == 4 && seg1_lens.size() == 4 && seg2_starts.size() == 4 && seg2_lens.size() == 4,
+                "seg vectors must have length 4");
+    const uint32_t slotStrideElems = ((maxChunk * packedWidth) + 15U) & ~15U;
+    TORCH_CHECK(static_cast<uint64_t>(slotStrideElems) * 4ULL * sizeof(int16_t) <= st.slotBytes,
+                "i32_as_i16_zigzag_sub exceeds P2P slotBytes");
+    uint64_t seg1[4], seg2[4];
+    for (int r = 0; r < 4; ++r) {
+        seg1[r] = (static_cast<uint64_t>(static_cast<uint32_t>(seg1_starts[r]))) |
+                  (static_cast<uint64_t>(static_cast<uint32_t>(seg1_lens[r])) << 32);
+        seg2[r] = (static_cast<uint64_t>(static_cast<uint32_t>(seg2_starts[r]))) |
+                  (static_cast<uint64_t>(static_cast<uint32_t>(seg2_lens[r])) << 32);
+    }
+    rsi_launch_async(
+        "launch_rsi_p2p_hccs_allgather_i32_as_i16_zigzag", launch_rsi_p2p_hccs_allgather_i32_as_i16_zigzag,
+        48U,
+        lcC.data_ptr(), compact_sub.data_ptr(),
+        st.peerBase[0], st.peerBase[1], st.peerBase[2], st.peerBase[3],
+        st.peerFlag[0], st.peerFlag[1], st.peerFlag[2], st.peerFlag[3],
+        st.slotBytes,
+        seg1[0], seg1[1], seg1[2], seg1[3],
+        seg2[0], seg2[1], seg2[2], seg2[3],
+        slotStrideElems, packedWidth, outCols, st.myRank, st.worldSize,
+        static_cast<uint32_t>(blk), static_cast<uint32_t>(total_rows));
 }
 
 void gdn_proj_conv_silu_gating_bnsd_dyn_out_torch(
@@ -1229,9 +1362,9 @@ void gdn_proj_conv_silu_gating_bnsd_dyn_out_torch(
     int64_t qkvDim = (2 * hk + hv) * d;
     uint32_t convDimLast = (conv_state.dim() >= 3 && conv_state.size(-1) == qkvDim) ? 1U : 0U;
     uint32_t slotStride = (conv_state.dim() >= 2) ? static_cast<uint32_t>(conv_state.stride(0)) : 0U;
-    auto aclStream = c10_npu::getCurrentNPUStream().stream(true);
-    launch_rsi_gdn_proj_conv_silu_gating_bnsd_dyn(
-        48U, aclStream,
+    rsi_launch_async(
+        "launch_rsi_gdn_proj_conv_silu_gating_bnsd_dyn", launch_rsi_gdn_proj_conv_silu_gating_bnsd_dyn,
+        48U,
         pC.data_ptr(), wC.data_ptr(), bC.data_ptr(), aC.data_ptr(), dtC.data_ptr(), wC.data_ptr(),
         q_out.data_ptr(), k_out.data_ptr(), v_out.data_ptr(), g_out.data_ptr(), b_out.data_ptr(),
         dyn_meta.data_ptr(), conv_state.data_ptr(),
@@ -1267,9 +1400,9 @@ void gdn_o_bnsd_gated_rmsnorm_quant_dyn_out_torch(
     uint32_t wIsFp32 = (wC.scalar_type() == at::kFloat) ? 1U : 0U;
     uint32_t ssmIsFp32 = (ssm_state.scalar_type() == at::kFloat) ? 1U : 0U;
     uint32_t ssmSlotStride = (ssm_state.dim() >= 2) ? static_cast<uint32_t>(ssm_state.stride(0)) : 0U;
-    auto aclStream = c10_npu::getCurrentNPUStream().stream(true);
-    launch_rsi_gdn_o_bnsd_gated_rmsnorm_quant_dyn(
-        48U, aclStream,
+    rsi_launch_async(
+        "launch_rsi_gdn_o_bnsd_gated_rmsnorm_quant_dyn", launch_rsi_gdn_o_bnsd_gated_rmsnorm_quant_dyn,
+        48U,
         obC.data_ptr(), pC.data_ptr(), wC.data_ptr(), out_q.data_ptr(), out_s.data_ptr(),
         dyn_meta.data_ptr(), fsC.data_ptr(), ssm_state.data_ptr(),
         static_cast<uint32_t>(tPad), static_cast<uint32_t>(obSeqLen),
@@ -1309,9 +1442,9 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> split_qkv_rmsnorm_mrope_gate_out_
     uint64_t posStrideAxis = static_cast<uint64_t>(positions.stride(0));
     uint64_t posStrideTok = static_cast<uint64_t>(positions.stride(1));
     uint32_t wIsFp32 = (qwC.scalar_type() == at::kFloat) ? 1U : 0U;
-    auto aclStream = c10_npu::getCurrentNPUStream().stream(true);
-    launch_rsi_split_qkv_rmsnorm_mrope_gate(
-        48U, aclStream,
+    rsi_launch_async(
+        "launch_rsi_split_qkv_rmsnorm_mrope_gate", launch_rsi_split_qkv_rmsnorm_mrope_gate,
+        48U,
         qkvC.data_ptr(), qwC.data_ptr(), kwC.data_ptr(), csC.data_ptr(), positions.data_ptr(),
         qOut.data_ptr(), kOut.data_ptr(), vOut.data_ptr(), gate_output.data_ptr(),
         static_cast<uint32_t>(numTokens), cacheRows, cacheStride,
@@ -1344,9 +1477,9 @@ void qsa_union_bitmap_out_torch(
     TORCH_CHECK(union_idx_out.is_contiguous() && union_count_out.is_contiguous() && exact_mask_out.is_contiguous(),
                 "union output buffers must be contiguous");
     if (groups == 0) return;
-    auto aclStream = c10_npu::getCurrentNPUStream().stream(true);
-    launch_rsi_qsa_union_bitmap(
-        48U, aclStream,
+    rsi_launch_async(
+        "launch_rsi_qsa_union_bitmap", launch_rsi_qsa_union_bitmap,
+        48U,
         cC.data_ptr(), vC.data_ptr(), mC.data_ptr(),
         union_idx_out.data_ptr(), union_count_out.data_ptr(), exact_mask_out.data_ptr(),
         static_cast<uint32_t>(rows), static_cast<uint32_t>(groups),
@@ -1364,9 +1497,8 @@ void update_gdn_dyn_meta_4g_torch(
     if (n_slots <= 0) return;
     uint32_t cIsI64 = (c0.scalar_type() == at::kLong) ? 1U : 0U;
     uint32_t pIsI64 = (p0.scalar_type() == at::kLong) ? 1U : 0U;
-    auto aclStream = c10_npu::getCurrentNPUStream().stream(true);
-    launch_rsi_update_gdn_dyn_meta_4g(
-        aclStream,
+    rsi_launch_stream_only_async(
+        "launch_rsi_update_gdn_dyn_meta_4g", launch_rsi_update_gdn_dyn_meta_4g,
         c0.data_ptr(), c1.data_ptr(), c2.data_ptr(), c3.data_ptr(),
         p0.data_ptr(), p1.data_ptr(), p2.data_ptr(), p3.data_ptr(),
         slot_grp_map.data_ptr(), dyn_meta_tbl.data_ptr(),
@@ -1387,12 +1519,12 @@ std::tuple<at::Tensor, at::Tensor> se_swiglu_gate_split_torch(
     TORCH_CHECK(inter_dim > 0 && inter_dim <= 1024 && router_dim >= 0 && router_dim <= 512 && gate_col + 16 <= nTot,
                 "se_swiglu_gate_split dims out of range");
     at::Tensor gaOut = at::empty({M, inter_dim}, mgC.options());
-    at::Tensor rtOut = (router_dim > 0) ? at::empty({M, router_dim}, mgC.options())
-                                        : at::empty({0}, mgC.options());
+    at::Tensor rtOut = (router_dim > 0) ? at::empty({M, router_dim}, mgC.options().dtype(at::kFloat))
+                                        : at::empty({0}, mgC.options().dtype(at::kFloat));
     if (M == 0) return {gaOut, rtOut};
-    auto aclStream = c10_npu::getCurrentNPUStream().stream(true);
-    launch_rsi_se_swiglu_gate_split(
-        48U, aclStream,
+    rsi_launch_async(
+        "launch_rsi_se_swiglu_gate_split", launch_rsi_se_swiglu_gate_split,
+        48U,
         mgC.data_ptr(), gaOut.data_ptr(),
         (router_dim > 0) ? rtOut.data_ptr() : gaOut.data_ptr(),
         static_cast<uint32_t>(M), static_cast<uint32_t>(nTot),
@@ -1434,9 +1566,9 @@ void gdn_o_bnsd_p3_gated_rmsnorm_quant_dyn_out_torch(
     uint32_t wIsFp32 = (wC.scalar_type() == at::kFloat) ? 1U : 0U;
     uint32_t ssmIsFp32 = (ssm_state.scalar_type() == at::kFloat) ? 1U : 0U;
     uint32_t ssmSlotStride = (ssm_state.dim() >= 2) ? static_cast<uint32_t>(ssm_state.stride(0)) : 0U;
-    auto aclStream = c10_npu::getCurrentNPUStream().stream(true);
-    launch_rsi_gdn_o_bnsd_p3_gated_rmsnorm_quant_dyn(
-        48U, aclStream,
+    rsi_launch_async(
+        "launch_rsi_gdn_o_bnsd_p3_gated_rmsnorm_quant_dyn", launch_rsi_gdn_o_bnsd_p3_gated_rmsnorm_quant_dyn,
+        48U,
         obC.data_ptr(), c1C.data_ptr(), c2C.data_ptr(),
         pC.data_ptr(), wC.data_ptr(), out_q.data_ptr(), out_s.data_ptr(),
         dyn_meta.data_ptr(), fsC.data_ptr(), ssm_state.data_ptr(),

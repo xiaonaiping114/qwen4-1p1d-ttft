@@ -4,6 +4,7 @@
 #include "torch_npu/csrc/core/npu/NPUStream.h"
 #include "../op_kernel/rsi_ops_tiling.h"
 #include "ops.h"
+#include "rsi_async_dispatch.h"
 
 extern "C" void rsi_qsa_pack_custom(
     uint32_t blockDim,
@@ -445,6 +446,14 @@ int64_t get_vector_core_num() {
 
 }  // namespace
 
+extern void launch_rsi_store_qsa_rows_i64(
+    uint32_t blockDim, void* stream, void* cacheAddr, void* slotsAddr, void* rowsAddr,
+    uint32_t numRows, uint32_t width, uint32_t pageSize, uint32_t numBlocks,
+    uint64_t cacheBlockStride, uint64_t cacheTokStride, uint64_t rowsRowStride, uint32_t slotsIsInt64);
+
+extern void launch_rsi_hc_gate_mix_int8(
+    uint32_t blockDim, void* stream, void* normQIn, void* normScaleIn, void* gateIn, void* mixedOut, uint32_t rows);
+
 namespace rsi_ascendc {
 
 at::Tensor qsa_pack_torch(
@@ -479,11 +488,10 @@ at::Tensor qsa_pack_torch(
     uint32_t alignedWidth = static_cast<uint32_t>(((output_width + 7) / 8) * 8);
     uint32_t qpIsInt64 = (qp.scalar_type() == at::kLong) ? 1U : 0U;
 
-    auto aclStream = c10_npu::getCurrentNPUStream().stream(true);
-    rsi_qsa_pack_custom(
+    rsi_launch_custom_async(
+        "rsi_qsa_pack_custom", rsi_qsa_pack_custom,
         usedCores,
         nullptr,
-        aclStream,
         reinterpret_cast<uint8_t*>(bi.mutable_data_ptr()),
         reinterpret_cast<uint8_t*>(qp.mutable_data_ptr()),
         reinterpret_cast<uint8_t*>(sl.mutable_data_ptr()),
@@ -539,11 +547,10 @@ static at::Tensor launch_hc_combine_impl(
     if (usedCores == 0) usedCores = 1;
 
     // Pass scalar tiling directly by value: ZERO HBM alloc, ZERO use-after-free, ZERO sync aclrtMemcpy stall!
-    auto aclStream = c10_npu::getCurrentNPUStream().stream(true);
-    rsi_hc_combine_custom(
+    rsi_launch_custom_async(
+        "rsi_hc_combine_custom", rsi_hc_combine_custom,
         usedCores,
         nullptr,
-        aclStream,
         reinterpret_cast<uint8_t*>(resC.mutable_data_ptr()),
         reinterpret_cast<uint8_t*>(blkC.mutable_data_ptr()),
         reinterpret_cast<uint8_t*>(scaleC.mutable_data_ptr()),
@@ -595,11 +602,10 @@ at::Tensor pack_int8_scale_torch(
     int64_t availCores = get_vector_core_num();
     uint32_t usedCores = static_cast<uint32_t>(rows < availCores ? rows : availCores);
     if (usedCores == 0) usedCores = 1;
-    auto aclStream = c10_npu::getCurrentNPUStream().stream(true);
-    rsi_pack_int8_scale_custom(
+    rsi_launch_custom_async(
+        "rsi_pack_int8_scale_custom", rsi_pack_int8_scale_custom,
         usedCores,
         nullptr,
-        aclStream,
         reinterpret_cast<uint8_t*>(qC.mutable_data_ptr()),
         reinterpret_cast<uint8_t*>(sC.mutable_data_ptr()),
         reinterpret_cast<uint8_t*>(out.mutable_data_ptr()),
@@ -624,11 +630,10 @@ at::Tensor dequant_packed_int8_scale_torch(
     int64_t availCores = get_vector_core_num();
     uint32_t usedCores = static_cast<uint32_t>(rows < availCores ? rows : availCores);
     if (usedCores == 0) usedCores = 1;
-    auto aclStream = c10_npu::getCurrentNPUStream().stream(true);
-    rsi_dequant_packed_int8_scale_custom(
+    rsi_launch_custom_async(
+        "rsi_dequant_packed_int8_scale_custom", rsi_dequant_packed_int8_scale_custom,
         usedCores,
         nullptr,
-        aclStream,
         reinterpret_cast<uint8_t*>(pC.mutable_data_ptr()),
         reinterpret_cast<uint8_t*>(out.mutable_data_ptr()),
         static_cast<uint32_t>(rows),
@@ -655,11 +660,10 @@ at::Tensor dequant_per_row_torch(
     int64_t availCores = get_vector_core_num();
     uint32_t usedCores = static_cast<uint32_t>(rows < availCores ? rows : availCores);
     if (usedCores == 0) usedCores = 1;
-    auto aclStream = c10_npu::getCurrentNPUStream().stream(true);
-    rsi_dequant_per_row_custom(
+    rsi_launch_custom_async(
+        "rsi_dequant_per_row_custom", rsi_dequant_per_row_custom,
         usedCores,
         nullptr,
-        aclStream,
         reinterpret_cast<uint8_t*>(qC.mutable_data_ptr()),
         reinterpret_cast<uint8_t*>(sC.mutable_data_ptr()),
         reinterpret_cast<uint8_t*>(out.mutable_data_ptr()),
@@ -699,11 +703,10 @@ at::Tensor pack_moe_sp_all_torch(
     int64_t availCores = get_vector_core_num();
     uint32_t usedCores = static_cast<uint32_t>(rows < availCores ? rows : availCores);
     if (usedCores == 0) usedCores = 1;
-    auto aclStream = c10_npu::getCurrentNPUStream().stream(true);
-    rsi_pack_moe_sp_custom(
+    rsi_launch_custom_async(
+        "rsi_pack_moe_sp_custom", rsi_pack_moe_sp_custom,
         usedCores,
         nullptr,
-        aclStream,
         reinterpret_cast<uint8_t*>(qC.mutable_data_ptr()),
         reinterpret_cast<uint8_t*>(sC.mutable_data_ptr()),
         reinterpret_cast<uint8_t*>(wC.mutable_data_ptr()),
@@ -738,11 +741,10 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> unpack_moe_sp_all_tor
     int64_t availCores = get_vector_core_num();
     uint32_t usedCores = static_cast<uint32_t>(numGroups < availCores ? numGroups : availCores);
     if (usedCores == 0) usedCores = 1;
-    auto aclStream = c10_npu::getCurrentNPUStream().stream(true);
-    rsi_unpack_moe_sp_custom(
+    rsi_launch_custom_async(
+        "rsi_unpack_moe_sp_custom", rsi_unpack_moe_sp_custom,
         usedCores,
         nullptr,
-        aclStream,
         reinterpret_cast<uint8_t*>(pC.mutable_data_ptr()),
         reinterpret_cast<uint8_t*>(qOut.mutable_data_ptr()),
         reinterpret_cast<uint8_t*>(sOut.mutable_data_ptr()),
@@ -781,11 +783,10 @@ at::Tensor pack_moe_meta_torch(
     int64_t availCores = get_vector_core_num();
     uint32_t usedCores = static_cast<uint32_t>(rows < availCores ? rows : availCores);
     if (usedCores == 0) usedCores = 1;
-    auto aclStream = c10_npu::getCurrentNPUStream().stream(true);
-    rsi_pack_moe_sp_custom(
+    rsi_launch_custom_async(
+        "rsi_pack_moe_sp_custom", rsi_pack_moe_sp_custom,
         usedCores,
         nullptr,
-        aclStream,
         reinterpret_cast<uint8_t*>(sC.mutable_data_ptr()),  // unused when includeQ=0
         reinterpret_cast<uint8_t*>(sC.mutable_data_ptr()),
         reinterpret_cast<uint8_t*>(wC.mutable_data_ptr()),
@@ -818,11 +819,10 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> unpack_moe_meta_torch(
     int64_t availCores = get_vector_core_num();
     uint32_t usedCores = static_cast<uint32_t>(numGroups < availCores ? numGroups : availCores);
     if (usedCores == 0) usedCores = 1;
-    auto aclStream = c10_npu::getCurrentNPUStream().stream(true);
-    rsi_unpack_moe_sp_custom(
+    rsi_launch_custom_async(
+        "rsi_unpack_moe_sp_custom", rsi_unpack_moe_sp_custom,
         usedCores,
         nullptr,
-        aclStream,
         reinterpret_cast<uint8_t*>(pC.mutable_data_ptr()),
         reinterpret_cast<uint8_t*>(sOut.mutable_data_ptr()),  // unused when includeQ=0
         reinterpret_cast<uint8_t*>(sOut.mutable_data_ptr()),
@@ -856,11 +856,10 @@ at::Tensor qsa_gate_sigmoid_mul_torch(
     int64_t availCores = get_vector_core_num();
     uint32_t usedCores = static_cast<uint32_t>(numTiles < availCores ? numTiles : availCores);
     if (usedCores == 0) usedCores = 1;
-    auto aclStream = c10_npu::getCurrentNPUStream().stream(true);
-    rsi_qsa_gate_sigmoid_mul_custom(
+    rsi_launch_custom_async(
+        "rsi_qsa_gate_sigmoid_mul_custom", rsi_qsa_gate_sigmoid_mul_custom,
         usedCores,
         nullptr,
-        aclStream,
         reinterpret_cast<uint8_t*>(aC.mutable_data_ptr()),
         reinterpret_cast<uint8_t*>(gC.mutable_data_ptr()),
         reinterpret_cast<uint8_t*>(out.mutable_data_ptr()),
@@ -914,11 +913,10 @@ void ple_conv_prefill_torch(
     uint32_t usedCores = static_cast<uint32_t>(totalWork < availCores ? totalWork : availCores);
     if (usedCores == 0) usedCores = 1;
 
-    auto aclStream = c10_npu::getCurrentNPUStream().stream(true);
-    rsi_ple_conv_prefill_custom(
+    rsi_launch_custom_async(
+        "rsi_ple_conv_prefill_custom", rsi_ple_conv_prefill_custom,
         usedCores,
         nullptr,
-        aclStream,
         reinterpret_cast<uint8_t*>(xC.mutable_data_ptr()),
         reinterpret_cast<uint8_t*>(conv_state.data_ptr()),
         reinterpret_cast<uint8_t*>(wC.mutable_data_ptr()),
@@ -976,11 +974,10 @@ std::tuple<at::Tensor, at::Tensor> hc_combine_norm_torch(
     uint32_t usedCores = static_cast<uint32_t>(rows < availCores ? rows : availCores);
     if (usedCores == 0) usedCores = 1;
 
-    auto aclStream = c10_npu::getCurrentNPUStream().stream(true);
-    rsi_hc_combine_norm_custom(
+    rsi_launch_custom_async(
+        "rsi_hc_combine_norm_custom", rsi_hc_combine_norm_custom,
         usedCores,
         nullptr,
-        aclStream,
         reinterpret_cast<uint8_t*>(resC.mutable_data_ptr()),
         reinterpret_cast<uint8_t*>(blkC.mutable_data_ptr()),
         reinterpret_cast<uint8_t*>(injF.mutable_data_ptr()),
@@ -1019,11 +1016,10 @@ std::tuple<at::Tensor, at::Tensor> hc_down_silu_inject_torch(
     uint32_t usedCores = static_cast<uint32_t>(numBlocks < availCores ? numBlocks : availCores);
     if (usedCores == 0) usedCores = 1;
 
-    auto aclStream = c10_npu::getCurrentNPUStream().stream(true);
-    rsi_hc_down_silu_inject_custom(
+    rsi_launch_custom_async(
+        "rsi_hc_down_silu_inject_custom", rsi_hc_down_silu_inject_custom,
         usedCores,
         nullptr,
-        aclStream,
         reinterpret_cast<uint8_t*>(downC.mutable_data_ptr()),
         reinterpret_cast<uint8_t*>(actOut.mutable_data_ptr()),
         reinterpret_cast<uint8_t*>(injOut.mutable_data_ptr()),
@@ -1034,6 +1030,27 @@ std::tuple<at::Tensor, at::Tensor> hc_down_silu_inject_torch(
         has_inject ? 1U : 0U,
         usedCores);
     return {actOut, injOut};
+}
+
+at::Tensor hc_gate_mix_int8_torch(
+    const at::Tensor& norm_q,
+    const at::Tensor& norm_scale,
+    const at::Tensor& gate,
+    int64_t hc_count) {
+    TORCH_CHECK(norm_q.is_privateuseone() && norm_scale.is_privateuseone() && gate.is_privateuseone(),
+                "hc_gate_mix_int8: NPU tensors required");
+    TORCH_CHECK(norm_q.scalar_type() == at::kChar && norm_scale.scalar_type() == at::kFloat && gate.scalar_type() == at::kBFloat16,
+                "hc_gate_mix_int8: expected int8 norm_q, float32 norm_scale, bf16 gate");
+    TORCH_CHECK(hc_count == 4 && norm_q.size(1) == 8192 && gate.size(1) == 8192,
+                "hc_gate_mix_int8: fast4 expects hc_count=4, cols=8192");
+    at::Tensor qC = norm_q.is_contiguous() ? norm_q : norm_q.contiguous();
+    at::Tensor sC = norm_scale.is_contiguous() ? norm_scale : norm_scale.contiguous();
+    at::Tensor gC = gate.is_contiguous() ? gate : gate.contiguous();
+    int64_t rows = qC.size(0);
+    at::Tensor out = at::empty({rows, 2048}, gC.options());
+    if (rows == 0) return out;
+    rsi_launch_async("launch_rsi_hc_gate_mix_int8", launch_rsi_hc_gate_mix_int8, 48U, qC.data_ptr(), sC.data_ptr(), gC.data_ptr(), out.data_ptr(), static_cast<uint32_t>(rows));
+    return out;
 }
 
 at::Tensor hc_gate_mix_torch(
@@ -1059,11 +1076,10 @@ at::Tensor hc_gate_mix_torch(
     uint32_t usedCores = static_cast<uint32_t>(rows < availCores ? rows : availCores);
     if (usedCores == 0) usedCores = 1;
 
-    auto aclStream = c10_npu::getCurrentNPUStream().stream(true);
-    rsi_hc_gate_mix_custom(
+    rsi_launch_custom_async(
+        "rsi_hc_gate_mix_custom", rsi_hc_gate_mix_custom,
         usedCores,
         nullptr,
-        aclStream,
         reinterpret_cast<uint8_t*>(xC.mutable_data_ptr()),
         reinterpret_cast<uint8_t*>(gC.mutable_data_ptr()),
         reinterpret_cast<uint8_t*>(out.mutable_data_ptr()),
@@ -1092,11 +1108,10 @@ at::Tensor quant_per_channel_int8_torch(
     int64_t availCores = get_vector_core_num();
     uint32_t usedCores = static_cast<uint32_t>(rows < availCores ? rows : availCores);
     if (usedCores == 0) usedCores = 1;
-    auto aclStream = c10_npu::getCurrentNPUStream().stream(true);
-    rsi_quant_per_channel_int8_custom(
+    rsi_launch_custom_async(
+        "rsi_quant_per_channel_int8_custom", rsi_quant_per_channel_int8_custom,
         usedCores,
         nullptr,
-        aclStream,
         reinterpret_cast<uint8_t*>(xC.mutable_data_ptr()),
         reinterpret_cast<uint8_t*>(sC.mutable_data_ptr()),
         reinterpret_cast<uint8_t*>(out.mutable_data_ptr()),
@@ -1126,11 +1141,10 @@ at::Tensor dequant_sum_4way_torch(
     int64_t availCores = get_vector_core_num();
     uint32_t usedCores = static_cast<uint32_t>(localRows < availCores ? localRows : availCores);
     if (usedCores == 0) usedCores = 1;
-    auto aclStream = c10_npu::getCurrentNPUStream().stream(true);
-    rsi_dequant_sum_4way_custom(
+    rsi_launch_custom_async(
+        "rsi_dequant_sum_4way_custom", rsi_dequant_sum_4way_custom,
         usedCores,
         nullptr,
-        aclStream,
         reinterpret_cast<uint8_t*>(qC.mutable_data_ptr()),
         reinterpret_cast<uint8_t*>(sC.mutable_data_ptr()),
         reinterpret_cast<uint8_t*>(out.mutable_data_ptr()),
@@ -1155,11 +1169,10 @@ at::Tensor shared_expert_gate_add_torch(
     int64_t availCores = get_vector_core_num();
     uint32_t usedCores = static_cast<uint32_t>(rows < availCores ? rows : availCores);
     if (usedCores == 0) usedCores = 1;
-    auto aclStream = c10_npu::getCurrentNPUStream().stream(true);
-    rsi_shared_expert_gate_add_custom(
+    rsi_launch_custom_async(
+        "rsi_shared_expert_gate_add_custom", rsi_shared_expert_gate_add_custom,
         usedCores,
         nullptr,
-        aclStream,
         reinterpret_cast<uint8_t*>(shared.data_ptr()),
         reinterpret_cast<uint8_t*>(gate.data_ptr()),
         reinterpret_cast<uint8_t*>(routed.data_ptr()),
@@ -1191,11 +1204,10 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> gdn_projection_prepar
     int64_t availCores = get_vector_core_num();
     uint32_t usedCores = static_cast<uint32_t>(rows < availCores ? rows : availCores);
     if (usedCores == 0) usedCores = 1;
-    auto aclStream = c10_npu::getCurrentNPUStream().stream(true);
-    rsi_gdn_projection_prepare_custom(
+    rsi_launch_custom_async(
+        "rsi_gdn_projection_prepare_custom", rsi_gdn_projection_prepare_custom,
         usedCores,
         nullptr,
-        aclStream,
         reinterpret_cast<uint8_t*>(mixed_qkvz.data_ptr()),
         reinterpret_cast<uint8_t*>(mixed_ba.data_ptr()),
         reinterpret_cast<uint8_t*>(mixed_qkv.mutable_data_ptr()),
@@ -1232,11 +1244,10 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> gdn_projection_prepare_inplace_to
     int64_t availCores = get_vector_core_num();
     uint32_t usedCores = static_cast<uint32_t>(rows < availCores ? rows : availCores);
     if (usedCores == 0) usedCores = 1;
-    auto aclStream = c10_npu::getCurrentNPUStream().stream(true);
-    rsi_gdn_projection_prepare_custom(
+    rsi_launch_custom_async(
+        "rsi_gdn_projection_prepare_custom", rsi_gdn_projection_prepare_custom,
         usedCores,
         nullptr,
-        aclStream,
         reinterpret_cast<uint8_t*>(mixed_qkvz.data_ptr()),
         reinterpret_cast<uint8_t*>(mixed_ba.data_ptr()),
         reinterpret_cast<uint8_t*>(mixed_qkv.mutable_data_ptr()),
@@ -1273,11 +1284,10 @@ at::Tensor gdn_gated_rmsnorm_torch(
     int64_t availCores = get_vector_core_num();
     uint32_t usedCores = static_cast<uint32_t>(tokens < availCores ? tokens : availCores);
     if (usedCores == 0) usedCores = 1;
-    auto aclStream = c10_npu::getCurrentNPUStream().stream(true);
-    rsi_gdn_gated_rmsnorm_custom(
+    rsi_launch_custom_async(
+        "rsi_gdn_gated_rmsnorm_custom", rsi_gdn_gated_rmsnorm_custom,
         usedCores,
         nullptr,
-        aclStream,
         reinterpret_cast<uint8_t*>(x.data_ptr()),
         reinterpret_cast<uint8_t*>(z.data_ptr()),
         reinterpret_cast<uint8_t*>(wC.data_ptr()),
@@ -1315,11 +1325,10 @@ at::Tensor moe_mask_weights_torch(
     int64_t availCores = get_vector_core_num();
     uint32_t usedCores = static_cast<uint32_t>(blocks < availCores ? blocks : availCores);
     if (usedCores == 0) usedCores = 1;
-    auto aclStream = c10_npu::getCurrentNPUStream().stream(true);
-    rsi_moe_mask_weights_custom(
+    rsi_launch_custom_async(
+        "rsi_moe_mask_weights_custom", rsi_moe_mask_weights_custom,
         usedCores,
         nullptr,
-        aclStream,
         reinterpret_cast<uint8_t*>(wC.data_ptr()),
         reinterpret_cast<uint8_t*>(idC.data_ptr()),
         reinterpret_cast<uint8_t*>(out.mutable_data_ptr()),
@@ -1361,11 +1370,10 @@ at::Tensor qsa_rmsnorm_mrope_torch(
     int64_t availCores = get_vector_core_num();
     uint32_t usedCores = static_cast<uint32_t>(tokens < availCores ? tokens : availCores);
     if (usedCores == 0) usedCores = 1;
-    auto aclStream = c10_npu::getCurrentNPUStream().stream(true);
-    rsi_qsa_rmsnorm_mrope_custom(
+    rsi_launch_custom_async(
+        "rsi_qsa_rmsnorm_mrope_custom", rsi_qsa_rmsnorm_mrope_custom,
         usedCores,
         nullptr,
-        aclStream,
         reinterpret_cast<uint8_t*>(x.data_ptr()),
         reinterpret_cast<uint8_t*>(wC.data_ptr()),
         reinterpret_cast<uint8_t*>(csC.data_ptr()),
@@ -1415,11 +1423,10 @@ void mrope_qk_inplace_torch(
     int64_t availCores = get_vector_core_num();
     uint32_t usedCores = static_cast<uint32_t>(tokens < availCores ? tokens : availCores);
     if (usedCores == 0) usedCores = 1;
-    auto aclStream = c10_npu::getCurrentNPUStream().stream(true);
-    rsi_mrope_qk_inplace_custom(
+    rsi_launch_custom_async(
+        "rsi_mrope_qk_inplace_custom", rsi_mrope_qk_inplace_custom,
         usedCores,
         nullptr,
-        aclStream,
         reinterpret_cast<uint8_t*>(q.mutable_data_ptr()),
         reinterpret_cast<uint8_t*>(k.mutable_data_ptr()),
         reinterpret_cast<uint8_t*>(csC.data_ptr()),
@@ -1484,11 +1491,10 @@ void qsa_compress_norm_mrope_store_torch(
     int64_t availCores = get_vector_core_num();
     uint32_t usedCores = static_cast<uint32_t>(numRows < availCores ? numRows : availCores);
     if (usedCores == 0) usedCores = 1;
-    auto aclStream = c10_npu::getCurrentNPUStream().stream(true);
-    rsi_qsa_compress_norm_mrope_store_custom(
+    rsi_launch_custom_async(
+        "rsi_qsa_compress_norm_mrope_store_custom", rsi_qsa_compress_norm_mrope_store_custom,
         usedCores,
         nullptr,
-        aclStream,
         reinterpret_cast<uint8_t*>(raw_keys.data_ptr()),
         reinterpret_cast<uint8_t*>(rp.data_ptr()),
         reinterpret_cast<uint8_t*>(state_cache.data_ptr()),
@@ -1542,11 +1548,10 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> hc_gate_mix_quant_torch(
     int64_t availCores = get_vector_core_num();
     uint32_t usedCores = static_cast<uint32_t>(rows < availCores ? rows : availCores);
     if (usedCores == 0) usedCores = 1;
-    auto aclStream = c10_npu::getCurrentNPUStream().stream(true);
-    rsi_hc_gate_mix_quant_custom(
+    rsi_launch_custom_async(
+        "rsi_hc_gate_mix_quant_custom", rsi_hc_gate_mix_quant_custom,
         usedCores,
         nullptr,
-        aclStream,
         reinterpret_cast<uint8_t*>(xC.data_ptr()),
         reinterpret_cast<uint8_t*>(gC.data_ptr()),
         reinterpret_cast<uint8_t*>(mixed.mutable_data_ptr()),
@@ -1600,11 +1605,10 @@ std::tuple<at::Tensor, at::Tensor> dequant_sum_hc_combine_norm_torch(
     int64_t availCores = get_vector_core_num();
     uint32_t usedCores = static_cast<uint32_t>(rows < availCores ? rows : availCores);
     if (usedCores == 0) usedCores = 1;
-    auto aclStream = c10_npu::getCurrentNPUStream().stream(true);
-    rsi_dequant_sum_hc_combine_norm_custom(
+    rsi_launch_custom_async(
+        "rsi_dequant_sum_hc_combine_norm_custom", rsi_dequant_sum_hc_combine_norm_custom,
         usedCores,
         nullptr,
-        aclStream,
         reinterpret_cast<uint8_t*>(resC.data_ptr()),
         reinterpret_cast<uint8_t*>(qC.data_ptr()),
         reinterpret_cast<uint8_t*>(sC.data_ptr()),
@@ -1653,11 +1657,10 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> vit_qkv_rope_pad128_torch(
     int64_t availCores = get_vector_core_num();
     uint32_t usedCores = static_cast<uint32_t>(seqLen < availCores ? seqLen : availCores);
     if (usedCores == 0) usedCores = 1;
-    auto aclStream = c10_npu::getCurrentNPUStream().stream(true);
-    rsi_vit_qkv_rope_pad128_custom(
+    rsi_launch_custom_async(
+        "rsi_vit_qkv_rope_pad128_custom", rsi_vit_qkv_rope_pad128_custom,
         usedCores,
         nullptr,
-        aclStream,
         reinterpret_cast<uint8_t*>(qkvC.data_ptr()),
         reinterpret_cast<uint8_t*>(cosC.data_ptr()),
         reinterpret_cast<uint8_t*>(sinC.data_ptr()),
@@ -1684,16 +1687,45 @@ at::Tensor vit_unpad128_to_72_torch(const at::Tensor& in_pad) {
     int64_t availCores = get_vector_core_num();
     uint32_t usedCores = static_cast<uint32_t>(totalHeads < availCores ? totalHeads : availCores);
     if (usedCores == 0) usedCores = 1;
-    auto aclStream = c10_npu::getCurrentNPUStream().stream(true);
-    rsi_vit_unpad128_to_72_custom(
+    rsi_launch_custom_async(
+        "rsi_vit_unpad128_to_72_custom", rsi_vit_unpad128_to_72_custom,
         usedCores,
         nullptr,
-        aclStream,
         reinterpret_cast<uint8_t*>(inC.data_ptr()),
         reinterpret_cast<uint8_t*>(out.mutable_data_ptr()),
         static_cast<uint32_t>(totalHeads),
         usedCores);
     return out;
+}
+
+
+void store_qsa_rows_i64_torch(
+    at::Tensor& cache,
+    const at::Tensor& slot_mapping,
+    const at::Tensor& rows) {
+    TORCH_CHECK(cache.is_privateuseone() && slot_mapping.is_privateuseone() && rows.is_privateuseone(),
+                "store_qsa_rows_i64: all tensors must be on NPU");
+    TORCH_CHECK(cache.scalar_type() == at::kLong && rows.scalar_type() == at::kLong,
+                "store_qsa_rows_i64: cache and rows must be int64");
+    TORCH_CHECK(cache.dim() == 4 && cache.size(2) == 1 && cache.stride(3) == 1,
+                "store_qsa_rows_i64: cache must be [num_blocks, page_size, 1, width] contiguous on last dim");
+    int64_t num_rows = slot_mapping.numel();
+    if (num_rows == 0) return;
+    int64_t width = cache.size(3);
+    TORCH_CHECK(width > 0 && width <= 32, "store_qsa_rows_i64: width out of range");
+    at::Tensor slotsC = slot_mapping.reshape({-1}).contiguous();
+    at::Tensor rows2d = rows.reshape({num_rows, width});
+    if (rows2d.stride(1) != 1) rows2d = rows2d.contiguous();
+    uint32_t slotsIsInt64 = (slotsC.scalar_type() == at::kLong) ? 1U : 0U;
+    TORCH_CHECK(slotsIsInt64 || slotsC.scalar_type() == at::kInt, "slot_mapping must be int32 or int64");
+    rsi_launch_async(
+        "launch_rsi_store_qsa_rows_i64", launch_rsi_store_qsa_rows_i64,
+        48U,
+        cache.data_ptr(), slotsC.data_ptr(), rows2d.data_ptr(),
+        static_cast<uint32_t>(num_rows), static_cast<uint32_t>(width),
+        static_cast<uint32_t>(cache.size(1)), static_cast<uint32_t>(cache.size(0)),
+        static_cast<uint64_t>(cache.stride(0)), static_cast<uint64_t>(cache.stride(1)),
+        static_cast<uint64_t>(rows2d.stride(0)), slotsIsInt64);
 }
 
 void store_qsa_rows_bf16_torch(
@@ -1723,11 +1755,10 @@ void store_qsa_rows_bf16_torch(
     int64_t availCores = get_vector_core_num();
     uint32_t usedCores = static_cast<uint32_t>(numRows < availCores ? numRows : availCores);
     if (usedCores == 0) usedCores = 1;
-    auto aclStream = c10_npu::getCurrentNPUStream().stream(true);
-    rsi_store_qsa_rows_bf16_custom(
+    rsi_launch_custom_async(
+        "rsi_store_qsa_rows_bf16_custom", rsi_store_qsa_rows_bf16_custom,
         usedCores,
         nullptr,
-        aclStream,
         reinterpret_cast<uint8_t*>(cache.data_ptr()),
         reinterpret_cast<uint8_t*>(slotsC.data_ptr()),
         reinterpret_cast<uint8_t*>(rows2d.data_ptr()),

@@ -1,24 +1,24 @@
 # Qwen4-35B-A3B W4A8 on 8× Ascend 910B1 · 1P1D TTFT Optimization
 
-> **多模态推理首 Token 延迟优化｜TTFT 1938 ms → 442 ms，降低 77.2%**
+**单并发 TTFT 从 1,938.2 ms 降到 423.20 ms（−78.2%），16 并发从 14,603.8 ms 降到 4,091.70 ms（−72.0%）。**
 
-在 8 张 910B1 上，用 4 张卡做 Prefill、4 张卡做 Decode。每条请求包含约 10,000 个文本 token 和 16 张 512 × 512 图片。相对 V0，Exp 43 的平均首 token 延迟（TTFT）在单并发下降 **77.2%**，在 16 并发下降 **68.0%**。
+默认版本为 [ag_iter_009_v215_4kalign_mme1930](config/ag_iter_009_v215_4kalign_mme1930.json)。单机 4 卡 Prefill + 4 卡 Decode，每个请求包含约 10,000 个文本 token 和 16 张 512 × 512 图片。下图展示各阶段的全量平均首 token 延迟，右下角单列 009 冷启动复测。
+
+[![单并发平均 TTFT 从 V0 的 1938.2 ms 降至 009 的 423.20 ms，复测 425.02 ms](docs/ttft-c1.svg)](docs/ttft-c1.svg)
+
+[![16 并发平均 TTFT 从 V0 的 14603.8 ms 降至 009 的 4091.70 ms，复测 4677.85 ms](docs/ttft-c16.svg)](docs/ttft-c16.svg)
 
 | 版本 | 单并发 TTFT | 16 并发 TTFT | 16 并发输出 | MME 总分 | Exact Acc |
 |---|---:|---:|---:|---:|---:|
 | [V0 原始基线](config/b3_off_baseline.json) | 1,938.2 ms | 14,603.8 ms | 291.80 tok/s | 1,920.78 | 77.59% |
-| [Exp 38 默认配置](config/ttft_38_1p1d_aclgraph_gdn_fastasgi_mtpfix_wave15.json) | 454.4 ms | 4,720.5 ms | **521.99 tok/s** | **1,923.45** | **78.35%** |
-| [Exp 43 最低延迟](config/ttft_43_1p1d_fastmeta_mergedse_backbone_wave20.json) | **442.4 ms** | **4,675.4 ms** | 520.44 tok/s | 未全测 | 未全测 |
+| [Exp 38](config/ttft_38_1p1d_aclgraph_gdn_fastasgi_mtpfix_wave15.json) | 454.4 ms | 4,720.5 ms | 521.99 tok/s | 1,923.45 | 78.35% |
+| [Exp 43](config/ttft_43_1p1d_fastmeta_mergedse_backbone_wave20.json) | 442.4 ms | 4,675.4 ms | 520.44 tok/s | 未全测 | 未全测 |
+| **009 原测** | **423.20 ms** | **4,091.70 ms** | **536.85 tok/s** | **1,930.06** | **77.25%** |
+| 009 冷启动复测 | 425.02 ms | 4,677.85 ms | 518.41 tok/s | 1,865.88 | 77.21% |
 
-[![单并发 TTFT 演进，从 V0 的 1,938.2 ms 到 Exp 42 的 444.9 ms](docs/ttft-c1.svg)](docs/ttft-c1.svg)
+**精度仍有波动。** 009 两次使用相同的配置、算子库和缓存补丁，全量 MME 分别答对 1,834 和 1,833 题（共 2,374 题），服务错误和未知答案均为 0。原测总分比 V0 高 9.28 分，逐题正确率低 0.34 个百分点。复测总分低于历史验收线 1,905.8。建议部署前重复全量评测。
 
-[![16 并发 TTFT 演进，从 V0 的 14,603.8 ms 到 Exp 38 的 4,720.5 ms](docs/ttft-c16.svg)](docs/ttft-c16.svg)
-
-两图取自原始优化报告，分别截至 Exp 42 和 Exp 38，点击可放大。上表补入了后续日志里的 Exp 43。图中只选取各自指标有改善的节点，部分单并发改进会降低高并发吞吐。[查看分阶段数据和回退原因](docs/experiments.md)。
-
-**第一次复现建议从 Exp 38 开始。** 这个版本最近一次完成了全量 MME，2,374 题答对 1,860 题，服务错误、格式错误和未知答案均为 0。相比 V0，总分增加 2.67 分，Exact Acc 提高 0.76 个百分点。Exp 43 再节省 12.0 ms 单并发 TTFT，但只记录了纯文本和 16 图两项冒烟测试。两项都正确回答了 `17 × 23 = 391`。如需采用 Exp 43，请先补跑全量 MME。
-
-> 2026-12-14 源码快照包含 [Exp 44 实验配置](config/ttft_44_1p1d_moemask_gdnp3fuse_cpufix_wave21.json) 和在研代码。该版本尚无完整压测或精度结论。历史结果来自各轮实验记录，本仓库提供一套当前源码和多组配置，切换 JSON 不会回滚历史源码或当时编译的动态库。
+**如何比较延迟。** 原测复用了刚跑完 MME 的服务，复测重新启动服务后预热。两次各完成 84/84 条正式请求。16 并发取全部 64 条，去掉首轮后分别约为 4,088.33 和 4,109.67 ms。[查看分轮结果、精度差异和历史实验](docs/experiments.md)。
 
 ## 实验环境
 
@@ -29,7 +29,7 @@
 | 推理框架 | vLLM 0.34.0，V2 ModelRunner，vLLM Ascend，MooncakeConnectorV2，AscendC 目标架构 `dav-2201` |
 | 模型 | `Qwen4-35B-A3B-w4a8`，40 层（30 GDN + 10 QSA），256 个专家，BF16 KV，MTP 每步最多 3 个草稿 token，Engram 卸载到 CPU |
 | 并行策略 | P 使用 0–3 卡，D 使用 4–7 卡。两端各 TP4、EP4、DP1、PP1，块大小 1,024，上下文上限 262,144，最多 32 条序列 |
-| Exp 38 / 43 | P 每批最多 16,384 token，PIECEWISE 图模式，ViT 按图片并行。D 每批最多 8,192 token，FULL_AND_PIECEWISE。两端关闭前缀缓存和多模态处理器缓存 |
+| 009 | P 每批最多 16,384 token，PIECEWISE 图模式，ViT 按图片并行。D 每批最多 8,192 token，FULL_AND_PIECEWISE。两端关闭前缀缓存和多模态处理器缓存 |
 
 [vLLM Ascend 官方 Qwen4 教程](https://docs.vllm.ai/projects/ascend/zh-cn/latest/tutorials/models/Qwen4-35B-A3B.html) 将该 A2 镜像列为实验性支持。官方参考组合为 HDK 26.2.RC1、CANN 9.3.0、torch_npu 2.10.0.post7、vLLM 0.34.0（`65ada0c4`）和基于 0.34.0rc1 的 vLLM Ascend。镜像标签可能更新，比较结果时请同时记录镜像 ID、权重版本和驱动版本。
 
@@ -46,7 +46,7 @@
 
 ## 代码改动
 
-框架内的改动集中在 `vllm_ascend/patch/`。安装脚本把 [platform](patches/platform) 和 [worker](patches/worker) 复制进独立的框架副本，通过两个 `__init__.py` 按环境变量注册补丁。vLLM 源码保持原样。代理、启动脚本、压测和评测工具独立运行。
+安装脚本把 [platform](patches/platform) 和 [worker](patches/worker) 复制进独立的框架副本，通过两个 `__init__.py` 按环境变量注册补丁。vLLM 源码保持原样。代理、启动脚本、压测和评测工具独立运行。
 
 | 阶段 | 主要改动及实现位置 | 单并发 TTFT |
 |---|---|---:|
@@ -56,10 +56,19 @@
 | Exp 18–28 | [AscendC](patches/worker/rsi_ascendc_ops) 融合 TextGR、PLE、量化和归约，[QSA](patches/worker/patch_rsi_qsa_sp.py) 分摊索引工作，[HCCS P2P](patches/worker/patch_rsi_p2p_hccs.py) 减少跨卡等待 | 503.95 ms |
 | Exp 30–38 | [GDN 并行前缀与图捕获](patches/worker/patch_rsi_gdn_parallel_prefix.py)，按路由统计[重排专家](patches/worker/patch_rsi_moe_balanced_ep.py)，[Prefill MTP](patches/worker/patch_rsi_prefill_mtp_cache_only.py) 只写所需 KV | 454.4 ms |
 | Exp 39–43 | [C++ epoll 预取图片](patches/platform/patch_mm_opt/rsi_http_fast.cpp)，[ASGI 提前触发](patches/platform/patch_rsi_fast_asgi.py)，合并共享专家和路由矩阵乘，复用 [GDN 元数据及图更新资源](patches/worker/patch_rsi_mallm_backbone_opt.py) | 442.4 ms |
+| Exp 44–46 | [GDN](patches/worker/patch_rsi_gdn_parallel_prefix.py) 第三阶段融合、FP32 路由、QSA MRoPE 和[边取图边分发](patches/platform/patch_mm_opt/http_pipeline.py) | 427.81 ms |
+| Exp 47–51 | 调整 ViT 和 HTTP 并发，隔离图捕获与普通执行的 GDN 工作区，改用 [OpCommand 异步下发](patches/worker/rsi_ascendc_ops/op_extension/rsi_async_dispatch.h) | 426.05 ms |
+| Exp 52–54 | [40 层 LPT v2](config/moe_ep4_lpt_perm_v2.json) 重排专家，评估 QSA 独立图与 [ND 输出投影](patches/worker/patch_rsi_qsa_preag_quant.py) | 429.67 ms |
+| **009** | [V2.15 BF16 算子](patches/worker/rsi_ascendc_ops) 和 [4 KiB 槽对齐](config/cache_overlay.py)，保留 ND 投影，关闭独立 QSA 图及两端 LM head W8A8 | **423.20 ms** |
 
-[![不同阶段单并发 TTFT 的耗时拆分估算](docs/breakdown.svg)](docs/breakdown.svg)
+### 009 的关键设置
 
-分项为报告中的耗时估算。端到端延迟以客户端记录为准。
+- **缓存布局**　P、D 共用同一个只读 `cache_config.py`。区域对齐按 512 字节与各 dtype 大小的最小公倍数计算，整个槽的分配大小再按至少 4,096 字节向上取整。两端布局必须一致。
+- **算子和通信**　两端设 `RSI_ASYNC_OP_DISPATCH=1`。P 端使用 40 层、每层 256 个专家的 EP4 排列，`RSI_QSA_OPROJ_ND=1`，`RSI_QSA_NPUGRAPH=0`。P 的 PIECEWISE 图仍开启。
+- **精度相关开关**　P、D 均设 `RSI_LM_HEAD_W8A8=0`，P 端另设 `RSI_TEXTGR_INT8_NORM=0` 和 `RSI_OVERLAP_SE_DOWNPROJ=0`。模型权重仍为 W4A8。
+- **图片流水线**　P 端 C++ 取图使用 16 条连接、每条深度 1，图片就绪后即可交给 Sidecar。P、D 的 Sidecar 进程数分别为 16 和 8，D 只读图头。
+
+历史各行取阶段末次实测。切换 JSON 会改变运行参数，算子和补丁仍使用当前源码。需要查看上一版代码时，可打开[此前的公开快照](https://github.com/xiaonaiping114/qwen4-1p1d-ttft/tree/fff9564f80204a22cdd40257a88ac89299778ac6)。
 
 ## 部署与复现
 
@@ -93,26 +102,28 @@ curl -fsS http://127.0.0.1:18510/v1/models
 curl -fsS http://127.0.0.1:8888/count
 ```
 
-[setup.sh](setup.sh) 只需在新目录执行一次。它准备 `src/` 框架副本，编译 `librsi_ascendc_ops.so`、`librsi_http_fast.so` 与 `rsi_pd_proxy`，再生成 2,048 张测试图。已有 `src/` 时会退出。默认启动 Exp 38，P、D 均健康后才启动代理。基线用 Python 代理，Exp 38 和 Exp 43 用 C++ 代理，带 `--strip-d-messages --reuse-prefilled-tokens`。发布脚本将 C++ 代理放进同镜像的独立 CPU 容器，历史实验在宿主机直接运行它。
+[setup.sh](setup.sh) 只需在新目录执行一次。它准备 `src/` 框架副本，编译 `librsi_ascendc_ops.so`、`librsi_http_fast.so` 与 `rsi_pd_proxy`，再生成 2,048 张测试图。已有 `src/` 时会退出。默认启动 009，P、D 均健康后才启动代理。基线用 Python 代理，009、Exp 38 和 Exp 43 用 C++ 代理，带 `--strip-d-messages --reuse-prefilled-tokens`。发布脚本将 C++ 代理放进同镜像的独立 CPU 容器，历史实验在宿主机直接运行它。
+
+009 启动时，[启动脚本](config/launch_rsi.sh) 从本地副本 `src/vllm-ascend/vllm_ascend/models/qwen4_exp/cache_config.py` 生成 `src/cache_config_009.py`，只读挂载到 P 和 D。基础文件缺失、替换位置不唯一或已有副本冲突时会停止。若提示哈希与原测不同，请检查基础框架版本。旧配置不加载此挂载。已有旧版部署时请另建目录重新编译，避免沿用旧库。
 
 确认模型名为 `Qwen4-35B-A3B`，图像计数为 2,048。启动失败时查看 `docker logs ttft-lab-p`、`docker logs ttft-lab-d` 和 `docker logs ttft-lab-proxy`。检查两端补丁是否加载、图是否捕获，以及是否出现动态库加载失败或回退。
 
 ### 3. 在同一配置上测性能和精度
 
 ```bash
-bash eval/scripts/run_perf.sh exp38 10 20 4 16
+bash eval/scripts/run_perf.sh iter009 10 20 4 16
 
 # 已有 MME.tsv 时可跳过下载
 curl -fL https://opencompass.openxlab.space/utils/VLMEval/MME.tsv -o eval/datasets/MME.tsv
-bash eval/scripts/run_mme.sh exp38 16 0
+bash eval/scripts/run_mme.sh iter009 16 0
 ```
 
 - **性能数据**由[图片生成器](eval/scripts/gen_images_512.py)和[压测脚本](eval/scripts/mm_perf_eval.py)合成。每请求使用独立文本和 16 张互不重复的 JPEG。文本经模型 tokenizer 校准，整条输入约 14,171 token。`temperature=0`，`max_tokens=512`。先预热 10 条，再串行 20 条，最后分 4 轮各并发 16 条，轮间隔 1 秒。正式请求共 84 条，要求全部成功，前缀缓存命中率为 0%。每次干净启动只做一次正式压测。
 - **指标口径**为代理客户端收到首个非空推理或正文增量的时间。只计正文的延迟另存为 `content_ttft_ms`。16 并发均值涵盖全部 64 条，稳态取后 3 轮。吞吐用生成 token 总数除以该阶段总墙钟时间，含轮间等待。
 - **精度数据**采用 [VLMEvalKit 的 MME.tsv](https://github.com/open-compass/VLMEvalKit/blob/main/vlmeval/dataset/image_yorn.py)，共 14 个任务、2,374 道是非题。[评测脚本](eval/scripts/mme_eval_local.py)关闭思考，最多生成 8 个 token。每项得分为逐题正确率与同图两题全对率之和，所有任务相加得到总分。Exact Acc 单独统计逐题正确率。历史通过标准为全量完成、服务错误为 0、总分至少 1,905.8。
-- **结果检查**查看 `eval/results/perf/perf_exp38.json` 的 `phases.c1` 和 `phases.c16`，核对成功数、`ttft_ms.avg`、输出吞吐及 P/D 缓存计数。若 `/metrics` 抓取失败，零值无法证明没有缓存命中。精度摘要位于 `eval/results/mme/mme_exp38.summary.json`，核对 `rows`、`exact_acc`、`scores.perception + scores.reasoning` 和 `failure_class_counts.pipeline_or_serving_issue`。
+- **结果检查**查看 `eval/results/perf/perf_iter009.json` 的 `phases.c1` 和 `phases.c16`，核对成功数、`ttft_ms.avg`、输出吞吐及 P/D 缓存计数。若 `/metrics` 抓取失败，零值无法证明没有缓存命中。精度摘要位于 `eval/results/mme/mme_iter009.summary.json`，核对 `rows`、`exact_acc`、`scores.perception + scores.reasoning` 和 `failure_class_counts.pipeline_or_serving_issue`。
 
-### 4. 切换到最低延迟配置或基线
+### 4. 切换到 Exp 43 或 V0 基线
 
 ```bash
 bash config/launch_rsi.sh stop
@@ -136,6 +147,6 @@ python3 -m pip install numpy Pillow requests
 python3 -B patches/test_patches_local.py
 ```
 
-九项检查覆盖语法与配置、CPU 列表、图像预处理、跨实例元数据、性能分析、代理选项、Triton 辅助逻辑和补丁重复安装。发布时已通过这组检查并在本机编译 C++ 代理。AscendC、Linux epoll 动态库、容器部署和八卡结果仍需在目标机验证。
+十项检查覆盖语法与配置、CPU 列表、图像预处理、跨实例元数据、性能分析、代理选项、Triton 辅助逻辑、补丁重复安装、009 配置与缓存对齐。发布时已通过这组检查并在本机编译 C++ 代理。AscendC、Linux epoll 动态库、容器部署和八卡结果仍需在目标机验证。
 
 仓库只含源码、配置、图表与评测工具。镜像、权重、数据集和逐请求原始结果另行准备。来自 vLLM Ascend 的文件保留原版权头和 [Apache 2.0 文本](docs/third-party/Apache-2.0.txt)。

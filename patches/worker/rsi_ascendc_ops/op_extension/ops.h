@@ -90,6 +90,33 @@ std::tuple<at::Tensor, at::Tensor> hc_down_silu_inject_torch(
     int64_t hc_count,
     bool has_inject);
 
+at::Tensor hc_gate_mix_int8_torch(
+    const at::Tensor& norm_q,
+    const at::Tensor& norm_scale,
+    const at::Tensor& gate,
+    int64_t hc_count);
+
+void p2p_hccs_rs_hc_combine_norm_int8_out_torch(
+    const at::Tensor& x_full_bf16,
+    const at::Tensor& shared_add_bf16,
+    const at::Tensor& residual,
+    const at::Tensor& injection,
+    const at::Tensor& gamma_plus_1,
+    at::Tensor& comb_out,
+    at::Tensor& norm_q_out,
+    at::Tensor& norm_scale_out,
+    double eps,
+    int64_t hc_count,
+    bool has_shared_add);
+
+void p2p_hccs_hc_gate_mix_ag_from_int8_out_torch(
+    const at::Tensor& norm_q,
+    const at::Tensor& norm_scale,
+    const at::Tensor& gate_bf16,
+    at::Tensor& out_q,
+    at::Tensor& out_scale,
+    int64_t hc_count);
+
 at::Tensor hc_gate_mix_torch(
     const at::Tensor& x,
     const at::Tensor& gate,
@@ -200,6 +227,11 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> vit_qkv_rope_pad128_torch(
 
 at::Tensor vit_unpad128_to_72_torch(
     const at::Tensor& in_pad);
+
+void store_qsa_rows_i64_torch(
+    at::Tensor& cache,
+    const at::Tensor& slot_mapping,
+    const at::Tensor& rows);
 
 void store_qsa_rows_bf16_torch(
     at::Tensor& cache,
@@ -338,6 +370,16 @@ void p2p_hccs_allgather_i32_as_i16_zigzag_out_torch(
     const std::vector<int64_t>& seg1_lens,
     const std::vector<int64_t>& seg2_starts,
     const std::vector<int64_t>& seg2_lens);
+
+void p2p_hccs_allgather_i32_as_i16_zigzag_sub_out_torch(
+    const at::Tensor& local_compact,
+    at::Tensor& compact_sub,
+    const std::vector<int64_t>& seg1_starts,
+    const std::vector<int64_t>& seg1_lens,
+    const std::vector<int64_t>& seg2_starts,
+    const std::vector<int64_t>& seg2_lens,
+    int64_t blk,
+    int64_t total_rows);
 
 void gdn_proj_conv_silu_gating_bnsd_dyn_out_torch(
     const at::Tensor& packed_qkvzba,

@@ -52,7 +52,16 @@ _FUSE_MOE_RS_HC = os.environ.get("RSI_FUSE_MOE_RS_HC", "0") == "1"
 _OVERLAP_SHARED_EXPERT = os.environ.get("RSI_OVERLAP_SHARED_EXPERT", "0") == "1"
 _QSA_OVERLAP_QKV_INDEXER = os.environ.get("RSI_QSA_OVERLAP_QKV_INDEXER", "0") == "1"
 _MERGED_SE_ROUTER = os.environ.get("RSI_MERGED_SE_ROUTER_GEMM", "0") == "1"
+_INT8_NORM = os.environ.get("RSI_TEXTGR_INT8_NORM", "0") == "1"
+_QSA_NPUGRAPH = os.environ.get("RSI_QSA_NPUGRAPH", "0") == "1"
+_QSA_OPROJ_ND = os.environ.get("RSI_QSA_OPROJ_ND", "0") == "1"
 _PATCHED = False
+
+_QSA_GRAPH_POOL: Any = None
+_QSA_GRAPH_STATE: dict[str, dict[str, Any]] = {}
+_QSA_STATIC_META: dict[str, Any] = {}
+_QSA_STEP_KEY: list[Any] = [None]
+_QSA_SKIP_LOGGED: list[bool] = [False]
 
 _MOE_FUSED_REGISTRY: dict[str, tuple[Any, Any, torch.Tensor, float, int]] = {}
 _SE_AUX_STREAM: Any = None
@@ -226,6 +235,274 @@ def _register_custom_op() -> None:
 
                 qkv = layer.qkv_proj.quant_method.apply(layer.qkv_proj, prepared)
 
+            # Private-Pool Static T_pad=14336 10-Layer QSA NPUGraph (ZERO global_graph_pool touch!)
+            # Eliminates ~250 eager Python/PyTorch/aclnn dispatches + 20 CPU GetWorkspaceSize calls +
+            # cross-rank Python jitter + 14171%512 GBSA tail skew across all 10 QSA layers!
+            if (
+                _QSA_NPUGRAPH
+                and qkv.ndim == 2
+                and int(qkv.shape[0]) == 14336
+                and int(q_int8.shape[0]) == 14336
+                and int(layer.topk_indices_buffer.shape[0]) >= 14336
+                and not torch.npu.is_current_stream_capturing()
+            ):
+                metadata = fc.attn_metadata
+                if isinstance(metadata, list):
+                    metadata = metadata[0]
+                if isinstance(metadata, dict):
+                    raw_prefix = layer.indexer.raw_key_cache.prefix
+                    cmp_prefix = layer.indexer.compressed_key_cache.prefix
+                    main_m = metadata.get(layer.layer_name)
+                    raw_m = metadata.get(raw_prefix)
+                    cmp_m = metadata.get(cmp_prefix)
+                    mtp_skip = False
+                    try:
+                        from vllm_ascend.patch.worker import patch_rsi_prefill_mtp_cache_only as _pmtp
+
+                        mtp_skip = bool(getattr(_pmtp._TLS, "mtp_kv_store_only", False))
+                    except Exception:
+                        pass
+                    qsa_graph_ok = (
+                        not mtp_skip
+                        and main_m is not None
+                        and raw_m is not None
+                        and cmp_m is not None
+                        and getattr(raw_m, "pcp_context", None) is None
+                        and getattr(cmp_m, "num_decodes", 1) == 0
+                        and getattr(cmp_m, "num_prefills", 0) == 1
+                        and (getattr(raw_m, "_rsi_is_pos0", False) or getattr(main_m, "_rsi_is_pos0", False))
+                        and int(raw_m.num_actual_tokens) == int(main_m.num_actual_tokens)
+                        and int(cmp_m.num_actual_tokens) == int(main_m.num_actual_tokens)
+                        and not getattr(layer.indexer, "skip_topk", False)
+                        and 8192 < int(main_m.num_actual_tokens) <= 14336
+                        and int(getattr(main_m, "max_query_len", 0)) == int(main_m.num_actual_tokens)
+                    )
+                    if not qsa_graph_ok and not _QSA_SKIP_LOGGED[0] and main_m is not None and int(getattr(main_m, "num_actual_tokens", 0)) > 8192:
+                        _QSA_SKIP_LOGGED[0] = True
+                        logger.info(
+                            "[patch_rsi_qsa_preag_quant] QSA NPUGraph guard skip diag: mtp=%s T=%s max_q=%s cmp_dec=%s cmp_pre=%s raw_pos0=%s main_pos0=%s skip_topk=%s",
+                            mtp_skip,
+                            getattr(main_m, "num_actual_tokens", None),
+                            getattr(main_m, "max_query_len", None),
+                            getattr(cmp_m, "num_decodes", None) if cmp_m is not None else None,
+                            getattr(cmp_m, "num_prefills", None) if cmp_m is not None else None,
+                            getattr(raw_m, "_rsi_is_pos0", None) if raw_m is not None else None,
+                            getattr(main_m, "_rsi_is_pos0", None),
+                            getattr(layer.indexer, "skip_topk", None),
+                        )
+                    if qsa_graph_ok:
+                        lstate = _QSA_GRAPH_STATE.get(resolved)
+                        if lstate is None:
+                            lstate = {"phase": 0, "graph": None, "ptrs": None, "failed": False, "logged": False}
+                            _QSA_GRAPH_STATE[resolved] = lstate
+                        if not lstate["failed"]:
+                            from vllm_ascend.models.qwen4_exp.qsa import (
+                                attention_transfer_window,
+                                maybe_save_kv_layer_to_connector,
+                                wait_for_kv_layer_from_connector,
+                            )
+                            from vllm_ascend.patch.worker import patch_rsi_qsa_sp as _qsp
+
+                            T_pad = 14336
+                            T_act = int(main_m.num_actual_tokens)
+                            dev = qkv.device
+
+                            # Initialize static metadata bundle ONCE per process (never evicted!)
+                            smeta = _QSA_STATIC_META.get("bundle")
+                            if smeta is None:
+                                class _StaticMeta:
+                                    pass
+
+                                def _make_sm(src_m):
+                                    sm = _StaticMeta()
+                                    for k, v in vars(src_m).items():
+                                        setattr(sm, k, v)
+                                    sm.num_actual_tokens = T_pad
+                                    sm.max_query_len = T_pad
+                                    sm.max_seq_len = T_pad
+                                    sm.num_decodes = 0
+                                    sm.num_prefills = 1
+                                    sm._rsi_is_pos0 = True
+                                    sm.pcp_context = None
+                                    sm_t = getattr(src_m, "slot_mapping", None)
+                                    if torch.is_tensor(sm_t):
+                                        sm.slot_mapping = torch.full((T_pad,), -1, dtype=sm_t.dtype, device=dev)
+                                    bt_t = getattr(src_m, "block_table", None)
+                                    if torch.is_tensor(bt_t):
+                                        sm.block_table = torch.zeros((1, bt_t.shape[1]), dtype=bt_t.dtype, device=dev)
+                                    st_t = getattr(src_m, "state_table", None)
+                                    if torch.is_tensor(st_t):
+                                        sm.state_table = torch.zeros_like(st_t[:1])
+                                    qsl_t = getattr(src_m, "query_start_loc", None)
+                                    sm.query_start_loc = torch.tensor(
+                                        [0, T_pad], dtype=(qsl_t.dtype if torch.is_tensor(qsl_t) else torch.int32), device=dev
+                                    )
+                                    sl_t = getattr(src_m, "seq_lens", None)
+                                    sm.seq_lens = torch.tensor(
+                                        [T_pad], dtype=(sl_t.dtype if torch.is_tensor(sl_t) else torch.int32), device=dev
+                                    )
+                                    t2r_t = getattr(src_m, "token_to_req", None)
+                                    sm.token_to_req = torch.zeros(
+                                        (T_pad,), dtype=(t2r_t.dtype if torch.is_tensor(t2r_t) else torch.int32), device=dev
+                                    )
+                                    lp_t = getattr(src_m, "logical_positions", None)
+                                    sm.logical_positions = torch.arange(
+                                        T_pad, dtype=(lp_t.dtype if torch.is_tensor(lp_t) else torch.int32), device=dev
+                                    )
+                                    return sm
+
+                                smeta = {
+                                    "main": _make_sm(main_m),
+                                    "raw": _make_sm(raw_m),
+                                    "cmp": _make_sm(cmp_m),
+                                }
+                                _QSA_STATIC_META["bundle"] = smeta
+
+                            # Update static slot_mappings, block_tables & state_tables ONCE per step (~50us across 10L!)
+                            step_key = (id(main_m), id(raw_m), id(cmp_m))
+                            if _QSA_STEP_KEY[0] != step_key:
+                                _QSA_STEP_KEY[0] = step_key
+                                cmp_ratio = int(getattr(layer.indexer, "compress_ratio", 4))
+                                main_pg = int(layer.kv_cache[0].shape[1])
+                                raw_pg = int(layer.indexer.raw_key_cache.key_cache.shape[1])
+                                cmp_pg = int(layer.indexer.compressed_key_cache.kv_cache.shape[1])
+
+                                def _sync_sm(dst_m, src_m, n_tok_real, n_tok_pad, pg_sz):
+                                    if hasattr(dst_m, "slot_mapping") and torch.is_tensor(dst_m.slot_mapping):
+                                        dst_m.slot_mapping.fill_(-1)
+                                        src_sm = src_m.slot_mapping
+                                        n_copy = min(int(src_sm.shape[0]), int(dst_m.slot_mapping.shape[0]))
+                                        if n_copy > 0:
+                                            dst_m.slot_mapping[:n_copy].copy_(src_sm[:n_copy])
+                                    if hasattr(dst_m, "block_table") and torch.is_tensor(dst_m.block_table):
+                                        bt_cols = int(dst_m.block_table.shape[1])
+                                        n_real = max(1, min(bt_cols, (n_tok_real + pg_sz - 1) // pg_sz))
+                                        n_pad = min(bt_cols, (n_tok_pad + pg_sz - 1) // pg_sz)
+                                        dst_m.block_table[0, :n_real].copy_(src_m.block_table[0, :n_real])
+                                        if n_real < n_pad:
+                                            dst_m.block_table[0, n_real:n_pad].copy_(
+                                                src_m.block_table[0, :1].expand(n_pad - n_real)
+                                            )
+                                    if hasattr(dst_m, "state_table") and torch.is_tensor(dst_m.state_table):
+                                        dst_m.state_table[:1].copy_(src_m.state_table[:1])
+
+                                _sync_sm(smeta["main"], main_m, T_act, T_pad, main_pg)
+                                _sync_sm(smeta["raw"], raw_m, T_act, T_pad, raw_pg)
+                                _sync_sm(smeta["cmp"], cmp_m, max(1, T_act // cmp_ratio), T_pad // cmp_ratio, cmp_pg)
+
+                            ptrs = (
+                                q_int8.data_ptr(),
+                                s_fp32.data_ptr(),
+                                positions.data_ptr(),
+                                qkv.data_ptr(),
+                                output.data_ptr(),
+                                gate.data_ptr(),
+                            )
+
+                            def _exec_qsa_body_static() -> None:
+                                sm_main = smeta["main"]
+                                sm_raw = smeta["raw"]
+                                sm_cmp = smeta["cmp"]
+                                old_main = metadata[layer.layer_name]
+                                old_raw = metadata[raw_prefix]
+                                old_cmp = metadata[cmp_prefix]
+                                metadata[layer.layer_name] = sm_main
+                                metadata[raw_prefix] = sm_raw
+                                metadata[cmp_prefix] = sm_cmp
+                                try:
+                                    q_t, k_t, v_t, _ = layer._project_qkv_gate(qkv, positions, gate_out=gate)
+                                    q_v = q_t.view(-1, layer.num_heads, layer.head_dim)
+                                    k_v = k_t.view(-1, layer.num_kv_heads, layer.head_dim)
+                                    v_v = v_t.view(-1, layer.num_kv_heads, layer.head_dim)
+                                    layer.indexer(
+                                        q_int8,
+                                        positions,
+                                        layer.topk_indices_buffer[:T_pad],
+                                        attn=layer,  # type: ignore[call-arg]
+                                        prepared_input=prepared,
+                                        main_key=None,
+                                        main_value=None,
+                                        main_key_cache=None,
+                                        main_value_cache=None,
+                                        main_slot_mapping=None,
+                                        main_source_row_map=None,
+                                        projected_index_query=None,
+                                        projected_index_key=None,
+                                        indexer_pcp_payload=None,
+                                    )
+                                    layer.impl.do_kv_cache_update(
+                                        layer, k_v, v_v, layer.kv_cache, sm_main.slot_mapping
+                                    )
+                                    with attention_transfer_window():
+                                        layer.impl.forward(
+                                            layer,
+                                            q_v,
+                                            layer.kv_cache,
+                                            sm_main,
+                                            output,
+                                            token_to_req=sm_raw.token_to_req,
+                                            logical_positions=sm_raw.logical_positions,
+                                            seq_lens=sm_raw.seq_lens,
+                                        )
+                                finally:
+                                    metadata[layer.layer_name] = old_main
+                                    metadata[raw_prefix] = old_raw
+                                    metadata[cmp_prefix] = old_cmp
+
+                            if lstate["graph"] is not None:
+                                if ptrs == lstate["ptrs"]:
+                                    wait_for_kv_layer_from_connector(layer.layer_name)
+                                    lstate["graph"].replay()
+                                    maybe_save_kv_layer_to_connector(layer.layer_name, list(layer.kv_cache))
+                                    if not lstate["logged"]:
+                                        lstate["logged"] = True
+                                        logger.info(
+                                            "[patch_rsi_qsa_preag_quant] HIT Private-Pool Static-14336 QSA NPUGraph replay! layer=%s T_act=%d",
+                                            resolved,
+                                            T_act,
+                                        )
+                                    return
+                            elif lstate["phase"] == 0:
+                                # Warmup #1 eager on static T_pad=14336 metadata (pre-caches all ops & sub_meta!)
+                                lstate["phase"] = 1
+                                wait_for_kv_layer_from_connector(layer.layer_name)
+                                _exec_qsa_body_static()
+                                maybe_save_kv_layer_to_connector(layer.layer_name, list(layer.kv_cache))
+                                return
+                            elif lstate["phase"] == 1:
+                                # Capture #2 into DEDICATED PRIVATE graph pool (ZERO global_graph_pool touch!)
+                                global _QSA_GRAPH_POOL
+                                if _QSA_GRAPH_POOL is None:
+                                    _QSA_GRAPH_POOL = torch.npu.graph_pool_handle()
+                                g_obj = torch.npu.NPUGraph()
+                                try:
+                                    wait_for_kv_layer_from_connector(layer.layer_name)
+                                    _qsp._IN_QSA_NPUGRAPH_CAPTURE = True
+                                    try:
+                                        with torch.npu.graph(g_obj, pool=_QSA_GRAPH_POOL):
+                                            _exec_qsa_body_static()
+                                    finally:
+                                        _qsp._IN_QSA_NPUGRAPH_CAPTURE = False
+                                    g_obj.replay()
+                                    maybe_save_kv_layer_to_connector(layer.layer_name, list(layer.kv_cache))
+                                    lstate["graph"] = g_obj
+                                    lstate["ptrs"] = ptrs
+                                    lstate["phase"] = 2
+                                    logger.info(
+                                        "[patch_rsi_qsa_preag_quant] CAPTURED Private-Pool Static-14336 QSA NPUGraph! layer=%s T_act=%d",
+                                        resolved,
+                                        T_act,
+                                    )
+                                    return
+                                except Exception as exc:
+                                    lstate["failed"] = True
+                                    logger.warning(
+                                        "[patch_rsi_qsa_preag_quant] Private-Pool QSA NPUGraph capture failed on %s (%s: %s); falling back to eager",
+                                        resolved,
+                                        type(exc).__name__,
+                                        exc,
+                                    )
+
             layer._run_qsa(
                 q_int8,
                 positions,
@@ -389,6 +666,102 @@ def _register_custom_op() -> None:
             mutates_args=["comb_out", "norm_out"],
         )
 
+    if not hasattr(torch.ops.vllm, "rsi_moe_fused_rs_hc_int8"):
+        from vllm_ascend.ops.fused_moe.dataclass.shared_experts import RoutedMoEMilestones
+
+        logged_moe_fused_i8 = [False]
+
+        def rsi_moe_fused_rs_hc_int8(
+            block_input: torch.Tensor,
+            hidden_states: torch.Tensor,
+            injection: torch.Tensor,
+            comb_out: torch.Tensor,
+            norm_q_out: torch.Tensor,
+            norm_scale_out: torch.Tensor,
+            layer_key: str,
+        ) -> None:
+            exp, re_obj, gamma_p1, eps_v, hc_cnt = _MOE_FUSED_REGISTRY[layer_key]
+            with exp._sequence_parallel_context():
+                mw = getattr(exp, "_rsi_merged_se_w_nz", None) if _MERGED_SE_ROUTER else None
+                if (
+                    mw is not None
+                    and not _OVERLAP_SHARED_EXPERT
+                    and block_input.dtype == torch.bfloat16
+                    and hasattr(torch.ops, "rsi_ascendc")
+                    and hasattr(torch.ops.rsi_ascendc, "se_swiglu_gate_split")
+                ):
+                    inter_d = int(exp._rsi_merged_se_inter)
+                    r_dim = int(exp._rsi_merged_se_rdim)
+                    g_col = int(exp._rsi_merged_se_gcol)
+                    mg = torch.nn.functional.linear(block_input, mw)
+                    ga_out, rt_out = torch.ops.rsi_ascendc.se_swiglu_gate_split(mg, inter_d, r_dim, g_col)
+                    shared_out, _ = exp.ascend_shared_experts.layer.down_proj(ga_out)
+                    router_logits = rt_out if r_dim > 0 else (
+                        exp._compute_router_logits(block_input, block_input) if exp.is_internal_router else block_input
+                    )
+                else:
+                    router_logits = (
+                        exp._compute_router_logits(block_input, block_input) if exp.is_internal_router else block_input
+                    )
+                    prepared_shared = exp.ascend_shared_experts.prepare_input_before_routed(block_input)
+                    shared_out = exp.ascend_shared_experts.forward(
+                        prepared_shared,
+                        RoutedMoEMilestones(),
+                        defer_output_wait=False,
+                        routed_output=None,
+                    )
+                consumed = [False]
+                fused_ctx = (
+                    "INT8_NORM",
+                    shared_out,
+                    hidden_states,
+                    injection,
+                    gamma_p1,
+                    eps_v,
+                    hc_cnt,
+                    comb_out,
+                    norm_q_out,
+                    norm_scale_out,
+                    consumed,
+                )
+                routed_res = re_obj.forward_impl(
+                    hidden_states=block_input,
+                    router_logits=router_logits,
+                    input_ids=None,
+                    _rsi_fused_rs_ctx=fused_ctx,
+                )
+                if not consumed[0]:
+                    import torch_npu
+
+                    routed_t = routed_res[0] if isinstance(routed_res, tuple) else routed_res
+                    c_t, n_t = torch.ops.rsi_ascendc.hc_combine_norm(
+                        hidden_states,
+                        routed_t + shared_out,
+                        injection,
+                        gamma_p1,
+                        float(eps_v),
+                        int(hc_cnt),
+                        True,
+                    )
+                    q_n, s_n = torch_npu.npu_dynamic_quant(n_t.contiguous())
+                    comb_out.copy_(c_t)
+                    norm_q_out.copy_(q_n)
+                    norm_scale_out.copy_(s_n.to(torch.float32))
+                elif not logged_moe_fused_i8[0]:
+                    logged_moe_fused_i8[0] = True
+                    logger.info(
+                        "[patch_rsi_qsa_preag_quant] HIT V2.9 INT8-Norm Cross-Layer MoE RS+SharedAdd+NextHC! key=%s local=%s capturing=%s",
+                        layer_key,
+                        tuple(block_input.shape),
+                        torch.npu.is_current_stream_capturing(),
+                    )
+
+        direct_register_custom_op(
+            op_name="rsi_moe_fused_rs_hc_int8",
+            op_func=rsi_moe_fused_rs_hc_int8,
+            mutates_args=["comb_out", "norm_q_out", "norm_scale_out"],
+        )
+
 
 def apply() -> None:
     global _PATCHED
@@ -459,6 +832,31 @@ def apply() -> None:
 
         def _run_mlp_maybe_fused(self: Any, hidden_states: torch.Tensor, block_input: torch.Tensor, injection: torch.Tensor | None):
             layer_key = getattr(self, "_rsi_moe_fused_key", "")
+            if (
+                _INT8_NORM
+                and _FUSE_MOE_RS_HC
+                and _P2P_HCCS
+                and layer_key
+                and self.use_sequence_parallel
+                and injection is not None
+                and hidden_states.ndim == 2
+                and hidden_states.shape[1] == 8192
+                and hasattr(torch.ops.vllm, "rsi_moe_fused_rs_hc_int8")
+                and hasattr(torch.ops.vllm, "rsi_sp_rs_add_hc_combine_norm_int8")
+            ):
+                comb_out = torch.empty_like(hidden_states)
+                norm_q_out = hidden_states.new_empty(hidden_states.shape, dtype=torch.int8)
+                norm_scale_out = hidden_states.new_empty((hidden_states.shape[0],), dtype=torch.float32)
+                torch.ops.vllm.rsi_moe_fused_rs_hc_int8(
+                    block_input,
+                    hidden_states,
+                    injection,
+                    comb_out,
+                    norm_q_out,
+                    norm_scale_out,
+                    layer_key,
+                )
+                return comb_out, norm_q_out, norm_scale_out
             if (
                 _FUSE_MOE_RS_HC
                 and _P2P_HCCS
@@ -721,7 +1119,11 @@ def apply() -> None:
                 flat_output = torch.ops.rsi_ascendc.qsa_gate_sigmoid_mul(flat_output, flat_gate)
             else:
                 flat_output = flat_output * torch.sigmoid(flat_gate)
-            attn_out, _ = attn.o_proj(flat_output)
+            w_kn = getattr(attn, "_rsi_oproj_w_kn", None) if _QSA_OPROJ_ND else None
+            if w_kn is not None:
+                attn_out = torch.matmul(flat_output, w_kn)
+            else:
+                attn_out, _ = attn.o_proj(flat_output)
 
             mlp_hc = self.mlp_hyper_connection
             if _FUSE_RS_HC and hasattr(mlp_hc, "rs_combine_and_mix"):
@@ -816,6 +1218,33 @@ def apply() -> None:
                                 linked,
                                 total_l,
                             )
+                        if _QSA_OPROJ_ND:
+                            oproj_cnt = 0
+                            for m in model.modules():
+                                if not isinstance(m, ModelCls):
+                                    continue
+                                for cur_l in getattr(m, "layers", ()):
+                                    attn_m = getattr(cur_l, "self_attn", None)
+                                    op_m = getattr(attn_m, "o_proj", None)
+                                    if (
+                                        getattr(cur_l, "_rsi_qsa_preag_ok", False)
+                                        and op_m is not None
+                                        and getattr(op_m, "bias", None) is None
+                                        and not getattr(op_m, "reduce_results", True)
+                                        and hasattr(op_m, "weight")
+                                        and torch.is_tensor(op_m.weight)
+                                        and op_m.weight.dtype == torch.bfloat16
+                                        and op_m.weight.ndim == 2
+                                    ):
+                                        # Cast out of FRACTAL_NZ into contiguous ND [K, N] for MatMulV3 (186us vs 361us!)
+                                        w_nd = torch_npu.npu_format_cast(op_m.weight.detach(), 2)
+                                        attn_m._rsi_oproj_w_kn = w_nd.t().contiguous()
+                                        oproj_cnt += 1
+                            if oproj_cnt > 0:
+                                logger.info(
+                                    "[patch_rsi_qsa_preag_quant] ARMED ND MatMulV3 QSA o_proj on %d QSA layers (-1.7~2.0ms bit-exact!)",
+                                    oproj_cnt,
+                                )
                     except Exception as exc:
                         logger.warning("[patch_rsi_qsa_preag_quant] Cross-layer inline link failed: %s", exc)
                     return ret

@@ -4,7 +4,7 @@
 set -euo pipefail
 
 source "$(dirname "$0")/env.sh"
-CFG_FILE="${2:-$RSI_ROOT/config/ttft_38_1p1d_aclgraph_gdn_fastasgi_mtpfix_wave15.json}"
+CFG_FILE="${2:-$RSI_ROOT/config/ag_iter_009_v215_4kalign_mme1930.json}"
 
 check_npu_free() {
     # Refuse to launch if ANY NPU process is currently running outside our containers
@@ -37,7 +37,7 @@ start_backend() {
     local name=$1 role=$2 devices=$3 socket_range=$4
     docker run -d --pull never --name "$name" --init --runtime ascend --privileged \
         --network host --shm-size 96g --log-opt max-size=200m --log-opt max-file=3 \
-        --mount "type=bind,src=$RSI_ROOT/src/vllm-ascend,dst=/vllm-workspace/vllm-ascend" \
+        "${framework_mounts[@]}" \
         --mount "type=bind,src=$RSI_ROOT/src/vllm,dst=/vllm-workspace/vllm" \
         --mount "type=bind,src=$RSI_ROOT/config,dst=/rsi/config,readonly" \
         --mount "type=bind,src=$RSI_ROOT/profiling,dst=/rsi/profiling" \
@@ -159,6 +159,11 @@ case "${1:-status}" in
         check_npu_free
         if [[ ! "$CFG_FILE" -ef "$RSI_ROOT/config/active.json" ]]; then
             cp "$CFG_FILE" "$RSI_ROOT/config/active.json"
+        fi
+        framework_mounts=(--mount "type=bind,src=$RSI_ROOT/src/vllm-ascend,dst=/vllm-workspace/vllm-ascend")
+        cache_mount=$(python3 "$RSI_ROOT/config/cache_overlay.py" "$RSI_ROOT/config/active.json" "$RSI_ROOT/src")
+        if [[ -n "$cache_mount" ]]; then
+            framework_mounts+=(--mount "$cache_mount")
         fi
         rm -f "$RSI_ROOT/logs/GUARD_ABORT.flag" "$RSI_ROOT/logs/PERF_EVAL_DONE.flag"
         echo "[launch_rsi] Launching P (0,1,2,3) and D (4,5,6,7) with $CFG_FILE..."

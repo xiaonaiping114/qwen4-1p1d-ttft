@@ -208,6 +208,48 @@ def apply() -> None:
                 _KEEP_LIBS.append(_vllm_lib_qrm)
             except Exception as e:
                 logger.warning("[patch_rsi_fast_triton] vllm.triton_qsa_rmsnorm_mrope impl override skipped: %s", e)
+            # Also hook AscendQSAIndexer._fused_norm_rope directly since vllm::triton_qsa_rmsnorm_mrope
+            # is already registered from Python and cannot be overridden via torch.library.Library!
+            try:
+                import vllm_ascend.models.qwen4_exp.qsa as _qsa_mod_qrm
+
+                IdxCls = getattr(_qsa_mod_qrm, "AscendQSAIndexer", None)
+                if IdxCls is not None and hasattr(IdxCls, "_fused_norm_rope") and not getattr(
+                    IdxCls._fused_norm_rope, "_rsi_ascendc_qrm_wrapped", False
+                ):
+                    orig_fnr = IdxCls._fused_norm_rope
+
+                    def _rsi_fused_norm_rope(self, tensor: torch.Tensor, norm: torch.nn.Module, positions: torch.Tensor) -> torch.Tensor:
+                        cache = self.rotary_emb._match_cos_sin_cache_dtype(tensor)
+                        if (
+                            tensor.shape[0] >= 16
+                            and cache.ndim == 2
+                            and cache.shape[0] > 0
+                            and cache.stride(-1) == 1
+                            and positions.dtype in (torch.int32, torch.int64)
+                            and positions.device == tensor.device
+                            and tensor.device.type == "npu"
+                            and tensor.dtype == torch.bfloat16
+                            and norm.weight.dtype == torch.bfloat16
+                            and cache.dtype == torch.bfloat16
+                        ):
+                            mrope_sec = list(self.rotary_emb.mrope_section) if positions.ndim == 2 else []
+                            return _rsi_qsa_rmsnorm_mrope(
+                                tensor=tensor,
+                                weight=norm.weight,
+                                cos_sin=cache,
+                                eps=norm.variance_epsilon,
+                                mrope_section=mrope_sec,
+                                rope_dim=self.rotary_emb.rotary_dim,
+                                positions=positions,
+                            )
+                        return orig_fnr(self, tensor, norm, positions)
+
+                    _rsi_fused_norm_rope._rsi_ascendc_qrm_wrapped = True  # type: ignore[attr-defined]
+                    IdxCls._fused_norm_rope = _rsi_fused_norm_rope  # type: ignore[method-assign]
+                    logger.info("[patch_rsi_fast_triton] Hooked AscendQSAIndexer._fused_norm_rope -> 48-AIV AscendC qsa_rmsnorm_mrope!")
+            except Exception as e:
+                logger.warning("[patch_rsi_fast_triton] Failed to hook AscendQSAIndexer._fused_norm_rope: %s", e)
 
         # 4. AscendMRotaryEmbedding.forward_oot (10 QSA layers: 3.25ms Triton + Index/Slice/copy -> ~0.35ms!)
         if os.environ.get("RSI_ASCENDC_MROPE_QK", "1") == "1" and hasattr(torch.ops.rsi_ascendc, "mrope_qk_inplace"):
@@ -660,6 +702,25 @@ def apply() -> None:
                                         slot_mapping.numel(),
                                     )
                                 torch.ops.rsi_ascendc.store_qsa_rows_bf16(c_view, slot_mapping.reshape(-1), r_view)
+                                return
+                        elif (
+                            source_row_map is None
+                            and cache.device.type == "npu"
+                            and cache.dtype == torch.int64
+                            and rows.dtype == torch.int64
+                            and cache.ndim == 4
+                            and cache.stride(3) == 1
+                            and slot_mapping.dtype in (torch.int32, torch.int64)
+                            and slot_mapping.numel() >= 16
+                            and hasattr(torch.ops.rsi_ascendc, "store_qsa_rows_i64")
+                        ):
+                            c_view = cache
+                            r_view = rows
+                            if c_view.shape[2] > 1 and c_view.stride(2) == c_view.shape[3] * c_view.stride(3):
+                                c_view = c_view.view(c_view.shape[0], c_view.shape[1], 1, -1)
+                                r_view = r_view.flatten(1)
+                            if c_view.shape[2] == 1 and 1 <= c_view.shape[3] <= 32:
+                                torch.ops.rsi_ascendc.store_qsa_rows_i64(c_view, slot_mapping.reshape(-1), r_view)
                                 return
                         orig_store_rows(cache, slot_mapping, rows, source_row_map)
 

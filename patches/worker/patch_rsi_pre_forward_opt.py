@@ -47,6 +47,7 @@ _UNION_NPU = os.environ.get("RSI_PRE_FWD_UNION_NPU", "1") == "1"
 _MM_NO_PIN = os.environ.get("RSI_PRE_FWD_MM_NO_PIN_ALLOC", "1") == "1"
 _VIT_PRELAUNCH = os.environ.get("RSI_PRE_FWD_VIT_PRELAUNCH", "1") == "1"
 _REPLICATE_EMBED = os.environ.get("RSI_REPLICATE_EMBED", "1") == "1"
+_PREL0_PROF = os.environ.get("RSI_PREL0_PROF", "0") == "1"
 _PATCHED = False
 
 # Reusable pre-allocated pinned staging buffers (ZERO per-step aclrtMallocHost sync!)
@@ -195,6 +196,7 @@ def _patch_vit_prelaunch() -> None:
     orig_exec_model = MRCls.execute_model
     orig_exec_mm = MSCls.execute_mm_encoder
     logged_pre = [False]
+    prof_shots = [0]
 
     def _rsi_ms_execute_mm_encoder(self, scheduled_encoder_inputs):
         # Fast-skip if all scheduled encoder inputs were already pre-launched and cached!
@@ -228,6 +230,17 @@ def _patch_vit_prelaunch() -> None:
         valid_dummy_state_slots: bool = False,
         randomize_inputs: bool = False,
     ):
+        import time as _t
+
+        do_prof = (
+            _PREL0_PROF
+            and prof_shots[0] < 5
+            and not dummy_run
+            and not is_profile
+            and int(getattr(scheduler_output, "total_num_scheduled_tokens", 0) or 0) >= 4096
+        )
+        t0 = _t.perf_counter() if do_prof else 0.0
+        t_vit_end = t0
         if (
             not dummy_run
             and not is_profile
@@ -252,8 +265,10 @@ def _patch_vit_prelaunch() -> None:
                     )
             except Exception as e:
                 logger.warning("[patch_rsi_pre_forward_opt] ViT pre-launch fallback: %s", e)
+        if do_prof:
+            t_vit_end = _t.perf_counter()
 
-        return orig_exec_model(
+        out = orig_exec_model(
             self,
             scheduler_output,
             intermediate_tensors=intermediate_tensors,
@@ -264,6 +279,19 @@ def _patch_vit_prelaunch() -> None:
             valid_dummy_state_slots=valid_dummy_state_slots,
             randomize_inputs=randomize_inputs,
         )
+        if do_prof:
+            t_end = _t.perf_counter()
+            prof_shots[0] += 1
+            logger.info(
+                "[RSI_PREL0_PROF] shot=%d pid=%d T=%d vit_launch_ms=%.2f exec_model_cpu_ms=%.2f total_cpu_ms=%.2f",
+                prof_shots[0],
+                os.getpid(),
+                int(getattr(scheduler_output, "total_num_scheduled_tokens", 0) or 0),
+                (t_vit_end - t0) * 1000.0,
+                (t_end - t_vit_end) * 1000.0,
+                (t_end - t0) * 1000.0,
+            )
+        return out
 
     _rsi_execute_model._rsi_vit_prelaunch_wrapped = True  # type: ignore[attr-defined]
     MSCls.execute_mm_encoder = _rsi_ms_execute_mm_encoder

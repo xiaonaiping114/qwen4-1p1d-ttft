@@ -146,6 +146,13 @@ def _register_p2p_splitting_ops() -> None:
                     torch.ops.rsi_ascendc.p2p_hccs_moe_preag_out(
                         flat, w_f32, id_i32, out_q, out_scale, out_w, out_id
                     )
+                    try:
+                        from vllm_ascend.patch.worker import patch_rsi_moe_balanced_ep as _mbe
+
+                        if _mbe._COLLECT_NOW_ACTIVE:
+                            _mbe.record_full_topk_ids(out_id)
+                    except Exception:
+                        pass
                     return
                 q_l, s_l = torch_npu.npu_dynamic_quant(flat)
                 topk = int(w_f32.shape[1])
@@ -163,6 +170,13 @@ def _register_p2p_splitting_ops() -> None:
                 out_scale.copy_(s_f)
                 out_w.copy_(w_f)
                 out_id.copy_(id_f)
+                try:
+                    from vllm_ascend.patch.worker import patch_rsi_moe_balanced_ep as _mbe
+
+                    if _mbe._COLLECT_NOW_ACTIVE:
+                        _mbe.record_full_topk_ids(out_id)
+                except Exception:
+                    pass
 
             direct_register_custom_op(
                 op_name="rsi_sp_moe_preag",
@@ -253,6 +267,129 @@ def _register_p2p_splitting_ops() -> None:
                 op_name="rsi_sp_hc_gate_mix_ag_int8_quant",
                 op_func=rsi_sp_hc_gate_mix_ag_int8_quant,
                 mutates_args=["out_q", "out_scale"],
+            )
+
+        if not hasattr(torch.ops.vllm, "rsi_sp_hc_gate_mix_ag_from_int8"):
+            logged_hcmix_ag_i8 = [False]
+
+            def rsi_sp_hc_gate_mix_ag_from_int8(
+                norm_q: torch.Tensor,
+                norm_scale: torch.Tensor,
+                gate_bf16: torch.Tensor,
+                out_q: torch.Tensor,
+                out_scale: torch.Tensor,
+                hc_count: int,
+                ws: int,
+            ) -> None:
+                nq_c = norm_q.contiguous()
+                ns_c = norm_scale.contiguous()
+                g_c = gate_bf16.contiguous()
+                local_rows = nq_c.shape[0]
+                if (
+                    ws == 4
+                    and hc_count == 4
+                    and nq_c.dtype == torch.int8
+                    and nq_c.shape[1] == 8192
+                    and 512 <= local_rows <= 4096
+                    and hasattr(torch.ops, "rsi_ascendc")
+                    and hasattr(torch.ops.rsi_ascendc, "p2p_hccs_hc_gate_mix_ag_from_int8_out")
+                    and is_p2p_hccs_ready(ws)
+                ):
+                    if not logged_hcmix_ag_i8[0]:
+                        logged_hcmix_ag_i8[0] = True
+                        logger.info(
+                            "[patch_rsi_p2p_hccs] HIT V2.9 INT8-Norm FUSED p2p_hccs_hc_gate_mix_ag_from_int8_out local=%s!",
+                            tuple(nq_c.shape),
+                        )
+                    torch.ops.rsi_ascendc.p2p_hccs_hc_gate_mix_ag_from_int8_out(
+                        nq_c, ns_c, g_c, out_q, out_scale, int(hc_count)
+                    )
+                    return
+                mixed = torch.ops.rsi_ascendc.hc_gate_mix_int8(nq_c, ns_c, g_c, int(hc_count))
+                q_l, s_l = torch_npu.npu_dynamic_quant(mixed.contiguous())
+                from vllm.distributed.parallel_state import get_tp_group
+
+                dev_grp = get_tp_group().device_group
+                fr = local_rows * ws
+                dist.all_gather_into_tensor(out_q[:fr], q_l, group=dev_grp)
+                dist.all_gather_into_tensor(out_scale[:fr], s_l.to(torch.float32), group=dev_grp)
+
+            direct_register_custom_op(
+                op_name="rsi_sp_hc_gate_mix_ag_from_int8",
+                op_func=rsi_sp_hc_gate_mix_ag_from_int8,
+                mutates_args=["out_q", "out_scale"],
+            )
+
+        if not hasattr(torch.ops.vllm, "rsi_sp_rs_add_hc_combine_norm_int8"):
+            logged_rs_add_i8 = [False]
+
+            def rsi_sp_rs_add_hc_combine_norm_int8(
+                x_full_bf16: torch.Tensor,
+                shared_add_bf16: torch.Tensor,
+                residual: torch.Tensor,
+                injection: torch.Tensor,
+                gamma_plus_1: torch.Tensor,
+                comb_out: torch.Tensor,
+                norm_q_out: torch.Tensor,
+                norm_scale_out: torch.Tensor,
+                eps: float,
+                hc_count: int,
+                ws: int,
+            ) -> None:
+                flat = x_full_bf16.reshape(-1, x_full_bf16.shape[-1]).contiguous()
+                if (
+                    ws == 4
+                    and hc_count == 4
+                    and flat.dtype == torch.bfloat16
+                    and flat.shape[1] == 2048
+                    and 2048 <= flat.shape[0] <= 16384
+                    and flat.shape[0] % 4 == 0
+                    and hasattr(torch.ops, "rsi_ascendc")
+                    and hasattr(torch.ops.rsi_ascendc, "p2p_hccs_rs_hc_combine_norm_int8_out")
+                    and is_p2p_hccs_ready(ws)
+                ):
+                    if not logged_rs_add_i8[0]:
+                        logged_rs_add_i8[0] = True
+                        logger.info(
+                            "[patch_rsi_p2p_hccs] HIT V2.9 INT8-Norm FUSED p2p_hccs_rs_hc_combine_norm_int8_out (MoE+Shared) flat=%s inj_dt=%s!",
+                            tuple(flat.shape),
+                            str(injection.dtype),
+                        )
+                    torch.ops.rsi_ascendc.p2p_hccs_rs_hc_combine_norm_int8_out(
+                        flat,
+                        shared_add_bf16.contiguous(),
+                        residual.contiguous(),
+                        injection.contiguous(),
+                        gamma_plus_1,
+                        comb_out,
+                        norm_q_out,
+                        norm_scale_out,
+                        float(eps),
+                        int(hc_count),
+                        True,
+                    )
+                    return
+                from vllm.distributed.parallel_state import get_ep_group
+
+                reduced = get_ep_group().reduce_scatter(flat, dim=0)
+                c_t, n_t = torch.ops.rsi_ascendc.hc_combine_norm(
+                    residual,
+                    reduced + shared_add_bf16,
+                    injection,
+                    gamma_plus_1,
+                    float(eps),
+                    int(hc_count),
+                    True,
+                )
+                q_n, s_n = torch_npu.npu_dynamic_quant(n_t.contiguous())
+                comb_out.copy_(c_t)
+                norm_q_out.copy_(q_n)
+                norm_scale_out.copy_(s_n.to(torch.float32))
+
+            direct_register_custom_op(
+                op_name="rsi_sp_rs_add_hc_combine_norm_int8",
+                op_func=rsi_sp_rs_add_hc_combine_norm_int8,
+                mutates_args=["comb_out", "norm_q_out", "norm_scale_out"],
             )
 
         if not hasattr(torch.ops.vllm, "rsi_sp_rs_add_hc_combine_norm"):

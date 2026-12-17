@@ -421,6 +421,34 @@ def apply() -> None:
             fused_ctx = _rsi_fused_rs_ctx if _rsi_fused_rs_ctx is not None else getattr(self, "_rsi_fused_rs_ctx", None)
             if (
                 fused_ctx is not None
+                and len(fused_ctx) == 11
+                and fused_ctx[0] == "INT8_NORM"
+                and _P2P_HCCS
+                and dp_size == 1
+                and tp_size == 4
+                and tp_size == ep_size
+                and fused_experts_results.routed_out.dtype == torch.bfloat16
+                and hasattr(torch.ops.vllm, "rsi_sp_rs_add_hc_combine_norm_int8")
+            ):
+                _, shared_out, res_h, inj_h, gamma_p1, eps_h, hc_cnt, comb_out, norm_q_out, norm_scale_out, consumed = fused_ctx
+                r_full = fused_experts_results.routed_out.contiguous()
+                torch.ops.vllm.rsi_sp_rs_add_hc_combine_norm_int8(
+                    r_full,
+                    shared_out,
+                    res_h,
+                    inj_h,
+                    gamma_p1,
+                    comb_out,
+                    norm_q_out,
+                    norm_scale_out,
+                    float(eps_h),
+                    int(hc_cnt),
+                    tp_size,
+                )
+                consumed[0] = True
+                routed_out = r_full[:1]
+            elif (
+                fused_ctx is not None
                 and _P2P_HCCS
                 and dp_size == 1
                 and tp_size == 4

@@ -34,6 +34,7 @@ _ENABLED = os.environ.get("RSI_ASCENDC_TEXTGR", "0") == "1"
 _USE_NZ = os.environ.get("RSI_ASCENDC_TEXTGR_NZ", "1") == "1"
 _FUSE_RS_HC = os.environ.get("RSI_FUSE_RS_HC", "0") == "1"
 _P2P_ZERO_COPY = os.environ.get("RSI_P2P_ZERO_COPY", "0") == "1"
+_INT8_NORM = os.environ.get("RSI_TEXTGR_INT8_NORM", "0") == "1"
 _PATCHED = False
 
 
@@ -150,6 +151,78 @@ def _register_rs_hc_op() -> None:
             op_func=rsi_sp_rs_hc_combine_norm,
             mutates_args=["comb_out", "norm_out"],
         )
+
+        if not hasattr(torch.ops.vllm, "rsi_sp_rs_hc_combine_norm_int8"):
+            logged_p2p_i8 = [False]
+
+            def rsi_sp_rs_hc_combine_norm_int8(
+                attn_out: torch.Tensor,
+                hidden_states: torch.Tensor,
+                injection: torch.Tensor,
+                gamma_plus_1: torch.Tensor,
+                comb_out: torch.Tensor,
+                norm_q_out: torch.Tensor,
+                norm_scale_out: torch.Tensor,
+                eps: float,
+                hc_count: int,
+            ) -> None:
+                tp_grp = get_tp_group()
+                ws = tp_grp.world_size
+                flat = attn_out.reshape(-1, attn_out.shape[-1]).contiguous()
+                if (
+                    ws == 4
+                    and hc_count == 4
+                    and flat.dtype == torch.bfloat16
+                    and flat.shape[1] == 2048
+                    and 2048 <= flat.shape[0] <= 16384
+                    and flat.shape[0] % 4 == 0
+                    and hasattr(torch.ops, "rsi_ascendc")
+                    and hasattr(torch.ops.rsi_ascendc, "p2p_hccs_rs_hc_combine_norm_int8_out")
+                ):
+                    from vllm_ascend.patch.worker.patch_rsi_p2p_hccs import is_p2p_hccs_ready
+
+                    if is_p2p_hccs_ready(ws):
+                        if not logged_p2p_i8[0]:
+                            logged_p2p_i8[0] = True
+                            logger.info(
+                                "[patch_rsi_textgr_fast] HIT V2.9 INT8-Norm FUSED p2p_hccs_rs_hc_combine_norm_int8_out (Attn/GDN) flat=%s inj_dt=%s!",
+                                tuple(flat.shape),
+                                str(injection.dtype),
+                            )
+                        torch.ops.rsi_ascendc.p2p_hccs_rs_hc_combine_norm_int8_out(
+                            flat,
+                            flat,
+                            hidden_states.contiguous(),
+                            injection.contiguous(),
+                            gamma_plus_1,
+                            comb_out,
+                            norm_q_out,
+                            norm_scale_out,
+                            float(eps),
+                            int(hc_count),
+                            False,
+                        )
+                        return
+                reduced = tp_grp.reduce_scatter(flat, dim=0)
+                c_t, n_t = torch.ops.rsi_ascendc.hc_combine_norm(
+                    hidden_states,
+                    reduced,
+                    injection,
+                    gamma_plus_1,
+                    float(eps),
+                    int(hc_count),
+                    True,
+                )
+                q_n, s_n = torch_npu.npu_dynamic_quant(n_t.contiguous())
+                comb_out.copy_(c_t)
+                norm_q_out.copy_(q_n)
+                norm_scale_out.copy_(s_n.to(torch.float32))
+
+            direct_register_custom_op(
+                op_name="rsi_sp_rs_hc_combine_norm_int8",
+                op_func=rsi_sp_rs_hc_combine_norm_int8,
+                mutates_args=["comb_out", "norm_q_out", "norm_scale_out"],
+            )
     except Exception as exc:
         logger.warning("[patch_rsi_textgr_fast] Failed to register rsi_sp_rs_hc_combine_norm: %s", exc)
 
@@ -237,6 +310,26 @@ def apply() -> None:
                 self._rsi_tgr_hc = int(self.hc_count)
                 self._rsi_tgr_lowrank = int(self.config.hc_lowrank)
                 self._rsi_tgr_use_combine = bool(self.use_combine)
+                self._rsi_tgr_i8_ready = False
+                self._rsi_tgr_down_i8_nz = None
+                self._rsi_tgr_down_scale = None
+                if _INT8_NORM and int(self.hc_count) == 4 and down_pad.shape[1] == 8192:
+                    try:
+                        import torch_npu
+
+                        w_t = down_pad.t().contiguous()  # [8192, 272]
+                        w_amax = w_t.float().abs().amax(dim=0).clamp_min(1e-8)
+                        w_sc = (w_amax / 127.0).to(torch.bfloat16).contiguous()
+                        w_q = torch.clamp(torch.round(w_t.float() / w_sc.float().unsqueeze(0)), -127, 127).to(torch.int8).contiguous()
+                        try:
+                            w_q_nz = torch_npu.npu_format_cast(w_q, ACL_FORMAT_FRACTAL_NZ)
+                        except Exception:
+                            w_q_nz = w_q
+                        self._rsi_tgr_down_i8_nz = w_q_nz
+                        self._rsi_tgr_down_scale = w_sc
+                        self._rsi_tgr_i8_ready = True
+                    except Exception as exc_i8:
+                        logger.warning("[patch_rsi_textgr_fast] INT8 down_proj prep failed: %s", exc_i8)
                 self._rsi_tgr_ready = True
                 if not logged_armed[0]:
                     logged_armed[0] = True
@@ -366,6 +459,47 @@ def apply() -> None:
 
         def _rsi_rs_combine_and_mix(self, hidden_states, full_block_output, prev_injection):
             if (
+                _INT8_NORM
+                and _FUSE_RS_HC
+                and getattr(self, "_rsi_tgr_i8_ready", False)
+                and hidden_states.ndim == 2
+                and hidden_states.shape[1] == 8192
+                and hasattr(torch.ops.vllm, "rsi_sp_rs_hc_combine_norm_int8")
+                and hasattr(torch.ops.rsi_ascendc, "hc_gate_mix_int8")
+            ):
+                import torch_npu
+
+                combined = torch.empty_like(hidden_states)
+                norm_q = hidden_states.new_empty(hidden_states.shape, dtype=torch.int8)
+                norm_scale = hidden_states.new_empty((hidden_states.shape[0],), dtype=torch.float32)
+                torch.ops.vllm.rsi_sp_rs_hc_combine_norm_int8(
+                    full_block_output,
+                    hidden_states,
+                    prev_injection,
+                    self._rsi_gamma_plus_1,
+                    combined,
+                    norm_q,
+                    norm_scale,
+                    self._rsi_tgr_eps,
+                    self._rsi_tgr_hc,
+                )
+                down_out = torch_npu.npu_quant_matmul(
+                    norm_q,
+                    self._rsi_tgr_down_i8_nz,
+                    self._rsi_tgr_down_scale,
+                    pertoken_scale=norm_scale,
+                    output_dtype=torch.bfloat16,
+                )
+                activated, injection = torch.ops.rsi_ascendc.hc_down_silu_inject(
+                    down_out,
+                    self._rsi_tgr_lowrank,
+                    self._rsi_tgr_hc,
+                    self._rsi_tgr_use_combine,
+                )
+                gate = F.linear(activated, self._rsi_tgr_up)
+                mixed = torch.ops.rsi_ascendc.hc_gate_mix_int8(norm_q, norm_scale, gate, self._rsi_tgr_hc)
+                return combined, mixed, (injection if self._rsi_tgr_use_combine else None)
+            if (
                 _FUSE_RS_HC
                 and getattr(self, "_rsi_tgr_ready", False)
                 and hasattr(torch.ops.vllm, "rsi_sp_rs_hc_combine_norm")
@@ -402,6 +536,51 @@ def apply() -> None:
             When prev_injection is None and prev_block_output is not None, prev layer already fused
             MoE RS + SharedAdd + HC-Combine + RMSNorm, so hidden_states=combined & prev_block_output=normalized!
             """
+            if (
+                _INT8_NORM
+                and prev_block_output is not None
+                and prev_block_output.dtype == torch.int8
+                and prev_injection is not None
+                and prev_injection.ndim == 1
+                and getattr(self, "_rsi_tgr_i8_ready", False)
+                and hasattr(torch.ops.vllm, "rsi_sp_hc_gate_mix_ag_from_int8")
+            ):
+                import torch_npu
+
+                combined = hidden_states
+                norm_q = prev_block_output
+                norm_scale = prev_injection
+                down_out = torch_npu.npu_quant_matmul(
+                    norm_q,
+                    self._rsi_tgr_down_i8_nz,
+                    self._rsi_tgr_down_scale,
+                    pertoken_scale=norm_scale,
+                    output_dtype=torch.bfloat16,
+                )
+                activated, injection = torch.ops.rsi_ascendc.hc_down_silu_inject(
+                    down_out,
+                    self._rsi_tgr_lowrank,
+                    self._rsi_tgr_hc,
+                    self._rsi_tgr_use_combine,
+                )
+                gate = F.linear(activated, self._rsi_tgr_up)
+                full_rows = norm_q.shape[0] * tp_ws
+                cols = norm_q.shape[1] // self._rsi_tgr_hc
+                if (
+                    _P2P_ZERO_COPY
+                    and tp_ws == 4
+                    and cols == 2048
+                    and hasattr(torch.ops, "rsi_ascendc")
+                    and hasattr(torch.ops.rsi_ascendc, "p2p_hccs_get_zc_attn_views")
+                ):
+                    q_full, s_full = torch.ops.rsi_ascendc.p2p_hccs_get_zc_attn_views(gate, full_rows)
+                else:
+                    q_full = norm_q.new_empty((full_rows, cols), dtype=torch.int8)
+                    s_full = norm_q.new_empty((full_rows,), dtype=torch.float32)
+                torch.ops.vllm.rsi_sp_hc_gate_mix_ag_from_int8(
+                    norm_q, norm_scale, gate, q_full, s_full, self._rsi_tgr_hc, tp_ws
+                )
+                return combined, q_full, s_full, (injection if self._rsi_tgr_use_combine else None)
             if prev_injection is None and prev_block_output is not None:
                 combined = hidden_states
                 normalized = prev_block_output

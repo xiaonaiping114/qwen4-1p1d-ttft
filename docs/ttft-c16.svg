@@ -1,167 +1,58 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1680 585" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif">
-        <defs>
-          <linearGradient id="c16Bg" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stop-color="#f8fafc"/><stop offset="100%" stop-color="#f1f5f9"/>
-          </linearGradient>
-          <linearGradient id="c16Area" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stop-color="#2563eb" stop-opacity="0.16"/><stop offset="100%" stop-color="#2563eb" stop-opacity="0.01"/>
-          </linearGradient>
-          <filter id="glow2"><feGaussianBlur stdDeviation="3" result="blur"/><feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
-          <filter id="sh2"><feDropShadow dx="0" dy="2" stdDeviation="2.2" flood-color="#0f172a" flood-opacity="0.10"/></filter>
-        </defs>
-
-        <rect width="1680" height="585" fill="url(#c16Bg)" rx="12"/>
-        <text x="840" y="29" text-anchor="middle" font-size="16" font-weight="800" fill="#1e293b">16 并发 (C=16) 版本演进：TTFT 延迟下降趋势 (ms) — 越低越好（V0 14,603.8ms → Exp 38 4,720.5ms！）</text>
-        <text x="840" y="48" text-anchor="middle" font-size="11" fill="#64748b">Y 轴 = C=16 平均 TTFT 延迟 (ms)，曲线向下代表高并发延迟持续下降 · 共 19 个严格单调正收益版本 V0 → Exp 12 → Exp 28 → Exp 36 → Exp 38</text>
-        <line x1="68" y1="468.0" x2="1655" y2="468.0" stroke="#cbd5e1" stroke-width="1.2"/>
-        <text x="60" y="472.0" text-anchor="end" font-size="10" fill="#64748b">0</text>
-        <line x1="68" y1="372.0" x2="1655" y2="372.0" stroke="#e2e8f0" stroke-width="0.8" stroke-dasharray="4,4"/>
-        <text x="60" y="376.0" text-anchor="end" font-size="10" fill="#94a3b8">4,000</text>
-        <line x1="68" y1="276.0" x2="1655" y2="276.0" stroke="#e2e8f0" stroke-width="0.8" stroke-dasharray="4,4"/>
-        <text x="60" y="280.0" text-anchor="end" font-size="10" fill="#94a3b8">8,000</text>
-        <line x1="68" y1="180.0" x2="1655" y2="180.0" stroke="#e2e8f0" stroke-width="0.8" stroke-dasharray="4,4"/>
-        <text x="60" y="184.0" text-anchor="end" font-size="10" fill="#94a3b8">12,000</text>
-        <line x1="68" y1="84.0" x2="1655" y2="84.0" stroke="#e2e8f0" stroke-width="0.8" stroke-dasharray="4,4"/>
-        <text x="60" y="88.0" text-anchor="end" font-size="10" fill="#94a3b8">16,000</text>
-        <text x="18" y="275" text-anchor="middle" font-size="11" fill="#64748b" transform="rotate(-90,18,275)">16 并发 TTFT 延迟 (ms) — 越低越好</text>
-        <path d="M88,117.5 L170,135.9 L252,146.8 L334,170.4 L416,224.4 L498,229.6 L580,293.4 L662,299.4 L744,307.4 L826,314.4 L908,328.2 L990,328.9 L1072,330.6 L1154,337.3 L1236,346.4 L1318,347.4 L1400,348.3 L1482,350.4 L1564,354.7 L1564,468 L88,468 Z" fill="url(#c16Area)"/>
-        <polyline points="88,117.5 170,135.9 252,146.8 334,170.4 416,224.4 498,229.6 580,293.4 662,299.4 744,307.4 826,314.4 908,328.2 990,328.9 1072,330.6 1154,337.3 1236,346.4 1318,347.4 1400,348.3 1482,350.4 1564,354.7" fill="none" stroke="#2563eb" stroke-width="2.8" stroke-linejoin="round" stroke-linecap="round"/>
-        <line x1="88" y1="123.5" x2="88" y2="148" stroke="#dc2626" stroke-width="1" stroke-dasharray="2,2"/>
-        <circle cx="88" cy="117.5" r="5.5" fill="#dc2626" stroke="#fff" stroke-width="1.9" filter="url(#sh2)"/>
-        <rect x="46.0" y="148" width="84" height="45" rx="6" fill="#fef2f2" stroke="#dc2626" stroke-width="1.0" filter="url(#sh2)"/>
-        <text x="88" y="162" text-anchor="middle" font-size="9.6" font-weight="800" fill="#dc2626">V0 基线</text>
-        <text x="88" y="175" text-anchor="middle" font-size="9.2" font-weight="700" fill="#991b1b">14,603.8ms</text>
-        <text x="88" y="187" text-anchor="middle" font-size="7.8" font-weight="700" fill="#64748b">稳态 9,817ms</text>
-        <line x1="170" y1="129.9" x2="170" y2="109" stroke="#d97706" stroke-width="1" stroke-dasharray="2,2"/>
-        <circle cx="170" cy="135.9" r="5.5" fill="#d97706" stroke="#fff" stroke-width="1.9" filter="url(#sh2)"/>
-        <rect x="119.0" y="64" width="102" height="45" rx="6" fill="#fff7ed" stroke="#d97706" stroke-width="1.0" filter="url(#sh2)"/>
-        <text x="170" y="78" text-anchor="middle" font-size="9.6" font-weight="800" fill="#b45309">V1·Sidecar</text>
-        <text x="170" y="91" text-anchor="middle" font-size="9.2" font-weight="700" fill="#92400e">13,835.8ms</text>
-        <text x="170" y="103" text-anchor="middle" font-size="7.8" font-weight="700" fill="#15803d">↓768ms</text>
-        <line x1="252" y1="152.8" x2="252" y2="214" stroke="#d97706" stroke-width="1" stroke-dasharray="2,2"/>
-        <circle cx="252" cy="146.8" r="5.5" fill="#d97706" stroke="#fff" stroke-width="1.9" filter="url(#sh2)"/>
-        <rect x="201.0" y="214" width="102" height="45" rx="6" fill="#fff7ed" stroke="#d97706" stroke-width="1.0" filter="url(#sh2)"/>
-        <text x="252" y="228" text-anchor="middle" font-size="9.6" font-weight="800" fill="#b45309">V2·HCCS</text>
-        <text x="252" y="241" text-anchor="middle" font-size="9.2" font-weight="700" fill="#92400e">13,384.4ms</text>
-        <text x="252" y="253" text-anchor="middle" font-size="7.8" font-weight="700" fill="#15803d">↓451ms</text>
-        <line x1="334" y1="164.4" x2="334" y2="131" stroke="#2563eb" stroke-width="1" stroke-dasharray="2,2"/>
-        <circle cx="334" cy="170.4" r="5.5" fill="#2563eb" stroke="#fff" stroke-width="1.9" filter="url(#sh2)"/>
-        <rect x="283.0" y="86" width="102" height="45" rx="6" fill="#eff6ff" stroke="#2563eb" stroke-width="1.0" filter="url(#sh2)"/>
-        <text x="334" y="100" text-anchor="middle" font-size="9.6" font-weight="800" fill="#1d4ed8">V4·阶段基准</text>
-        <text x="334" y="113" text-anchor="middle" font-size="9.2" font-weight="700" fill="#1e40af">12,400.1ms</text>
-        <text x="334" y="125" text-anchor="middle" font-size="7.8" font-weight="700" fill="#15803d">↓984ms·331t</text>
-        <line x1="416" y1="230.4" x2="416" y2="286" stroke="#2563eb" stroke-width="1" stroke-dasharray="2,2"/>
-        <circle cx="416" cy="224.4" r="6.8" fill="#2563eb" stroke="#fff" stroke-width="1.9" filter="url(#sh2)"/>
-        <rect x="365.0" y="286" width="102" height="45" rx="6" fill="#eff6ff" stroke="#2563eb" stroke-width="1.4" filter="url(#sh2)"/>
-        <text x="416" y="300" text-anchor="middle" font-size="9.6" font-weight="800" fill="#1d4ed8">Exp 1·分词</text>
-        <text x="416" y="313" text-anchor="middle" font-size="9.2" font-weight="700" fill="#1e40af">10,150.2ms</text>
-        <text x="416" y="325" text-anchor="middle" font-size="7.8" font-weight="700" fill="#15803d">↓2250ms·360t</text>
-        <line x1="498" y1="223.6" x2="498" y2="193" stroke="#7c3aed" stroke-width="1" stroke-dasharray="2,2"/>
-        <circle cx="498" cy="229.6" r="5.5" fill="#7c3aed" stroke="#fff" stroke-width="1.9" filter="url(#sh2)"/>
-        <rect x="447.0" y="148" width="102" height="45" rx="6" fill="#faf5ff" stroke="#7c3aed" stroke-width="1.0" filter="url(#sh2)"/>
-        <text x="498" y="162" text-anchor="middle" font-size="9.6" font-weight="800" fill="#6d28d9">Exp 6·AscC</text>
-        <text x="498" y="175" text-anchor="middle" font-size="9.2" font-weight="700" fill="#5b21b6">9,932.9ms</text>
-        <text x="498" y="187" text-anchor="middle" font-size="7.8" font-weight="700" fill="#15803d">↓217ms</text>
-        <line x1="580" y1="299.4" x2="580" y2="354" stroke="#7c3aed" stroke-width="1" stroke-dasharray="2,2"/>
-        <circle cx="580" cy="293.4" r="6.8" fill="#7c3aed" stroke="#fff" stroke-width="1.9" filter="url(#sh2)"/>
-        <rect x="529.0" y="354" width="102" height="45" rx="6" fill="#faf5ff" stroke="#7c3aed" stroke-width="1.4" filter="url(#sh2)"/>
-        <text x="580" y="368" text-anchor="middle" font-size="9.6" font-weight="800" fill="#6d28d9">Exp 7·双图</text>
-        <text x="580" y="381" text-anchor="middle" font-size="9.2" font-weight="700" fill="#5b21b6">7,276.8ms</text>
-        <text x="580" y="393" text-anchor="middle" font-size="7.8" font-weight="700" fill="#15803d">↓2656ms·418t</text>
-        <line x1="662" y1="293.4" x2="662" y2="193" stroke="#16a34a" stroke-width="1" stroke-dasharray="2,2"/>
-        <circle cx="662" cy="299.4" r="5.5" fill="#16a34a" stroke="#fff" stroke-width="1.9" filter="url(#sh2)"/>
-        <rect x="611.0" y="148" width="102" height="45" rx="6" fill="#f0fdf4" stroke="#16a34a" stroke-width="1.0" filter="url(#sh2)"/>
-        <text x="662" y="162" text-anchor="middle" font-size="9.6" font-weight="800" fill="#15803d">Exp 8·直出</text>
-        <text x="662" y="175" text-anchor="middle" font-size="9.2" font-weight="700" fill="#166534">7,024.3ms</text>
-        <text x="662" y="187" text-anchor="middle" font-size="7.8" font-weight="700" fill="#15803d">↓253ms·424t</text>
-        <line x1="744" y1="301.4" x2="744" y2="263" stroke="#16a34a" stroke-width="1" stroke-dasharray="2,2"/>
-        <circle cx="744" cy="307.4" r="5.5" fill="#16a34a" stroke="#fff" stroke-width="1.9" filter="url(#sh2)"/>
-        <rect x="693.0" y="218" width="102" height="45" rx="6" fill="#f0fdf4" stroke="#16a34a" stroke-width="1.0" filter="url(#sh2)"/>
-        <text x="744" y="232" text-anchor="middle" font-size="9.6" font-weight="800" fill="#15803d">Exp 10·FC1</text>
-        <text x="744" y="245" text-anchor="middle" font-size="9.2" font-weight="700" fill="#166534">6,693.1ms</text>
-        <text x="744" y="257" text-anchor="middle" font-size="7.8" font-weight="700" fill="#15803d">↓331ms·432t</text>
-        <line x1="826" y1="320.4" x2="826" y2="382" stroke="#16a34a" stroke-width="1" stroke-dasharray="2,2"/>
-        <circle cx="826" cy="314.4" r="5.5" fill="#16a34a" stroke="#fff" stroke-width="1.9" filter="url(#sh2)"/>
-        <rect x="775.0" y="382" width="102" height="45" rx="6" fill="#f0fdf4" stroke="#16a34a" stroke-width="1.0" filter="url(#sh2)"/>
-        <text x="826" y="396" text-anchor="middle" font-size="9.6" font-weight="800" fill="#15803d">Exp 11·SEDP</text>
-        <text x="826" y="409" text-anchor="middle" font-size="9.2" font-weight="700" fill="#166534">6,400.1ms</text>
-        <text x="826" y="421" text-anchor="middle" font-size="7.8" font-weight="700" fill="#15803d">↓293ms·441t</text>
-        <line x1="908" y1="322.2" x2="908" y2="193" stroke="#16a34a" stroke-width="1" stroke-dasharray="2,2"/>
-        <circle cx="908" cy="328.2" r="5.5" fill="#16a34a" stroke="#fff" stroke-width="1.9" filter="url(#sh2)"/>
-        <rect x="857.0" y="148" width="102" height="45" rx="6" fill="#f0fdf4" stroke="#16a34a" stroke-width="1.0" filter="url(#sh2)"/>
-        <text x="908" y="162" text-anchor="middle" font-size="9.6" font-weight="800" fill="#15803d">Exp 12·MoE</text>
-        <text x="908" y="175" text-anchor="middle" font-size="9.2" font-weight="700" fill="#166534">5,826.0ms</text>
-        <text x="908" y="187" text-anchor="middle" font-size="7.8" font-weight="700" fill="#15803d">↓574ms·471t</text>
-        <line x1="990" y1="322.9" x2="990" y2="263" stroke="#16a34a" stroke-width="1" stroke-dasharray="2,2"/>
-        <circle cx="990" cy="328.9" r="5.5" fill="#16a34a" stroke="#fff" stroke-width="1.9" filter="url(#sh2)"/>
-        <rect x="939.0" y="218" width="102" height="45" rx="6" fill="#f0fdf4" stroke="#16a34a" stroke-width="1.0" filter="url(#sh2)"/>
-        <text x="990" y="232" text-anchor="middle" font-size="9.6" font-weight="800" fill="#15803d">Exp 21·A2A</text>
-        <text x="990" y="245" text-anchor="middle" font-size="9.2" font-weight="700" fill="#166534">5,794.8ms</text>
-        <text x="990" y="257" text-anchor="middle" font-size="7.8" font-weight="700" fill="#15803d">↓31ms·464t</text>
-        <rect x="963.0" y="302.0" width="54" height="16" rx="8" fill="#f0fdf4" stroke="#16a34a" stroke-width="0.8"/>
-        <text x="990" y="313.0" text-anchor="middle" font-size="8" font-weight="800" fill="#15803d">↓31ms</text>
-        <line x1="1072" y1="324.6" x2="1072" y2="193" stroke="#16a34a" stroke-width="1" stroke-dasharray="2,2"/>
-        <circle cx="1072" cy="330.6" r="5.5" fill="#16a34a" stroke="#fff" stroke-width="1.9" filter="url(#sh2)"/>
-        <rect x="1021.0" y="148" width="102" height="45" rx="6" fill="#f0fdf4" stroke="#16a34a" stroke-width="1.0" filter="url(#sh2)"/>
-        <text x="1072" y="162" text-anchor="middle" font-size="9.6" font-weight="800" fill="#15803d">Exp 22·NUMA</text>
-        <text x="1072" y="175" text-anchor="middle" font-size="9.2" font-weight="700" fill="#166534">5,726.4ms</text>
-        <text x="1072" y="187" text-anchor="middle" font-size="7.8" font-weight="700" fill="#15803d">↓68ms·471t</text>
-        <rect x="1045.0" y="282.0" width="54" height="16" rx="8" fill="#f0fdf4" stroke="#16a34a" stroke-width="0.8"/>
-        <text x="1072" y="293.0" text-anchor="middle" font-size="8" font-weight="800" fill="#15803d">↓68ms</text>
-        <line x1="1154" y1="331.3" x2="1154" y2="263" stroke="#16a34a" stroke-width="1" stroke-dasharray="2,2"/>
-        <circle cx="1154" cy="337.3" r="5.5" fill="#16a34a" stroke="#fff" stroke-width="1.9" filter="url(#sh2)"/>
-        <rect x="1103.0" y="218" width="102" height="45" rx="6" fill="#f0fdf4" stroke="#16a34a" stroke-width="1.0" filter="url(#sh2)"/>
-        <text x="1154" y="232" text-anchor="middle" font-size="9.6" font-weight="800" fill="#15803d">Exp 23·破5s稳</text>
-        <text x="1154" y="245" text-anchor="middle" font-size="9.2" font-weight="700" fill="#166534">5,446.2ms</text>
-        <text x="1154" y="257" text-anchor="middle" font-size="7.8" font-weight="700" fill="#15803d">↓280ms·486t</text>
-        <rect x="1127.0" y="302.0" width="54" height="16" rx="8" fill="#f0fdf4" stroke="#16a34a" stroke-width="0.8"/>
-        <text x="1154" y="313.0" text-anchor="middle" font-size="8" font-weight="800" fill="#15803d">↓280ms</text>
-        <line x1="1236" y1="340.4" x2="1236" y2="193" stroke="#16a34a" stroke-width="1" stroke-dasharray="2,2"/>
-        <circle cx="1236" cy="346.4" r="6.8" fill="#16a34a" stroke="#fff" stroke-width="1.9" filter="url(#sh2)"/>
-        <rect x="1185.0" y="148" width="102" height="45" rx="6" fill="#f0fdf4" stroke="#16a34a" stroke-width="1.4" filter="url(#sh2)"/>
-        <text x="1236" y="162" text-anchor="middle" font-size="9.6" font-weight="800" fill="#15803d">Exp 26·QSP</text>
-        <text x="1236" y="175" text-anchor="middle" font-size="9.2" font-weight="700" fill="#166534">5,067.3ms</text>
-        <text x="1236" y="187" text-anchor="middle" font-size="7.8" font-weight="700" fill="#15803d">↓379ms·499t</text>
-        <rect x="1209.0" y="282.0" width="54" height="16" rx="8" fill="#dcfce7" stroke="#16a34a" stroke-width="0.8"/>
-        <text x="1236" y="293.0" text-anchor="middle" font-size="8" font-weight="800" fill="#15803d">↓379ms</text>
-        <line x1="1318" y1="341.4" x2="1318" y2="263" stroke="#16a34a" stroke-width="1" stroke-dasharray="2,2"/>
-        <circle cx="1318" cy="347.4" r="5.5" fill="#16a34a" stroke="#fff" stroke-width="1.9" filter="url(#sh2)"/>
-        <rect x="1267.0" y="218" width="102" height="45" rx="6" fill="#f0fdf4" stroke="#16a34a" stroke-width="1.0" filter="url(#sh2)"/>
-        <text x="1318" y="232" text-anchor="middle" font-size="9.6" font-weight="800" fill="#15803d">Exp 27·507t</text>
-        <text x="1318" y="245" text-anchor="middle" font-size="9.2" font-weight="700" fill="#166534">5,026.1ms</text>
-        <text x="1318" y="257" text-anchor="middle" font-size="7.8" font-weight="700" fill="#15803d">↓41ms·507t</text>
-        <rect x="1291.0" y="302.0" width="54" height="16" rx="8" fill="#f0fdf4" stroke="#16a34a" stroke-width="0.8"/>
-        <text x="1318" y="313.0" text-anchor="middle" font-size="8" font-weight="800" fill="#15803d">↓41ms</text>
-        <line x1="1400" y1="342.3" x2="1400" y2="193" stroke="#16a34a" stroke-width="1" stroke-dasharray="2,2"/>
-        <circle cx="1400" cy="348.3" r="5.5" fill="#16a34a" stroke="#fff" stroke-width="1.9" filter="url(#sh2)"/>
-        <rect x="1349.0" y="148" width="102" height="45" rx="6" fill="#f0fdf4" stroke="#16a34a" stroke-width="1.0" filter="url(#sh2)"/>
-        <text x="1400" y="162" text-anchor="middle" font-size="9.6" font-weight="800" fill="#15803d">Exp 28·破5s均</text>
-        <text x="1400" y="175" text-anchor="middle" font-size="9.2" font-weight="700" fill="#166534">4,989.0ms</text>
-        <text x="1400" y="187" text-anchor="middle" font-size="7.8" font-weight="700" fill="#15803d">↓37ms·514t</text>
-        <rect x="1373.0" y="282.0" width="54" height="16" rx="8" fill="#f0fdf4" stroke="#16a34a" stroke-width="0.8"/>
-        <text x="1400" y="293.0" text-anchor="middle" font-size="8" font-weight="800" fill="#15803d">↓37ms</text>
-        <line x1="1482" y1="344.4" x2="1482" y2="263" stroke="#16a34a" stroke-width="1" stroke-dasharray="2,2"/>
-        <circle cx="1482" cy="350.4" r="6.8" fill="#16a34a" stroke="#fff" stroke-width="1.9" filter="url(#sh2)"/>
-        <rect x="1431.0" y="218" width="102" height="45" rx="6" fill="#f0fdf4" stroke="#16a34a" stroke-width="1.4" filter="url(#sh2)"/>
-        <text x="1482" y="232" text-anchor="middle" font-size="9.6" font-weight="800" fill="#15803d">Exp 36·LPT</text>
-        <text x="1482" y="245" text-anchor="middle" font-size="9.2" font-weight="700" fill="#166534">4,899.7ms</text>
-        <text x="1482" y="257" text-anchor="middle" font-size="7.8" font-weight="700" fill="#15803d">↓89ms·514t</text>
-        <rect x="1455.0" y="302.0" width="54" height="16" rx="8" fill="#dcfce7" stroke="#16a34a" stroke-width="0.8"/>
-        <text x="1482" y="313.0" text-anchor="middle" font-size="8" font-weight="800" fill="#15803d">↓89ms</text>
-        <line x1="1564" y1="363.7" x2="1564" y2="386" stroke="#15803d" stroke-width="1.3"/>
-        <circle cx="1564" cy="354.7" r="8.8" fill="#15803d" stroke="#fff" stroke-width="2.5" filter="url(#glow2)"/>
-        <rect x="1492" y="386" width="166" height="56" rx="8" fill="#dcfce7" stroke="#15803d" stroke-width="2.2" filter="url(#sh2)"/>
-        <text x="1575.0" y="403" text-anchor="middle" font-size="10.2" font-weight="800" fill="#15803d">🏆 Exp 38·4.72s</text>
-        <text x="1575.0" y="419" text-anchor="middle" font-size="10.5" font-weight="800" fill="#14532d">4,720.5ms·↓67.7%</text>
-        <text x="1575.0" y="433" text-anchor="middle" font-size="8.2" fill="#334155">稳态4,159·522.0t!</text>
-        <rect x="1537.0" y="282.0" width="54" height="16" rx="8" fill="#dcfce7" stroke="#16a34a" stroke-width="0.8"/>
-        <text x="1564" y="293.0" text-anchor="middle" font-size="8" font-weight="800" fill="#15803d">↓179ms</text>
-
-        <rect x="68" y="506" width="1587" height="56" rx="10" fill="#fff" stroke="#e2e8f0" stroke-width="1.2" filter="url(#sh2)"/>
-        <text x="94" y="539" font-size="14" font-weight="800" fill="#1d4ed8">C=16 整体收益</text>
-        <text x="216" y="539" font-size="13.5" font-weight="700" fill="#1e293b">V0 14,603.8 ms → Exp 38 4,720.5 ms（稳态 4,159 ms 首破 4.2s，吞吐 522.0 tok/s 创新高！）</text>
-        <rect x="1078" y="514" width="272" height="40" rx="20" fill="#eff6ff" stroke="#2563eb" stroke-width="2"/>
-        <text x="1214" y="539" text-anchor="middle" font-size="15.5" font-weight="800" fill="#1d4ed8">↓ 9,883.3 ms (-67.7%)</text>
-        <rect x="1364" y="514" width="272" height="40" rx="20" fill="#f0fdf4" stroke="#16a34a" stroke-width="1.5"/>
-        <text x="1500" y="539" text-anchor="middle" font-size="12.5" font-weight="800" fill="#15803d">吞吐 291.8 → 522.0 (+78.9%)</text>
-      </svg>
+<svg xmlns="http://www.w3.org/2000/svg" width="1156" height="430" viewBox="0 0 1156 430" font-family="system-ui,Segoe UI,PingFang SC,Microsoft YaHei,sans-serif" fill="#162b43">
+<title>16 并发，V0 至 009 平均 TTFT 降低 72.0%</title>
+<defs><linearGradient id="fill" x2="0" y2="1"><stop stop-color="#2359b5" stop-opacity=".20"/><stop offset="1" stop-color="#2359b5" stop-opacity=".02"/></linearGradient></defs>
+<rect x="1" y="1" width="1154" height="428" rx="18" fill="#f8fafc" stroke="#dce4ed"/>
+<text x="34" y="46.0" text-anchor="start" font-size="27" font-weight="700" fill="#132e46">16 并发 · 平均 TTFT（ms）</text>
+<text x="1115" y="46.0" text-anchor="end" font-size="26" font-weight="700" fill="#2359b5">较 V0 降低 72.0%</text>
+<path d="M88 306 H1108" stroke="#d9e2ea" stroke-dasharray="5 5"/>
+<text x="74" y="312.0" text-anchor="end" font-size="16" font-weight="500" fill="#495f76">0</text>
+<path d="M88 258 H1108" stroke="#d9e2ea" stroke-dasharray="5 5"/>
+<text x="74" y="264.0" text-anchor="end" font-size="16" font-weight="500" fill="#495f76">4,000</text>
+<path d="M88 210 H1108" stroke="#d9e2ea" stroke-dasharray="5 5"/>
+<text x="74" y="216.0" text-anchor="end" font-size="16" font-weight="500" fill="#495f76">8,000</text>
+<path d="M88 162 H1108" stroke="#d9e2ea" stroke-dasharray="5 5"/>
+<text x="74" y="168.0" text-anchor="end" font-size="16" font-weight="500" fill="#495f76">12,000</text>
+<path d="M88 114 H1108" stroke="#d9e2ea" stroke-dasharray="5 5"/>
+<text x="74" y="120.0" text-anchor="end" font-size="16" font-weight="500" fill="#495f76">16,000</text>
+<polygon points="105,306 105,130.75 191,157.20 277,221.71 363,236.09 449,237.28 535,246.13 621,249.35 707,249.90 793,249.89 879,250.47 965,250.00 1051,256.90 1051,306" fill="url(#fill)"/>
+<polyline points="105,130.75 191,157.20 277,221.71 363,236.09 449,237.28 535,246.13 621,249.35 707,249.90 793,249.89 879,250.47 965,250.00 1051,256.90" stroke="#2359b5" stroke-linejoin="round" stroke-width="4" fill="none"/>
+<circle cx="105" cy="130.8" r="6" fill="#2359b5" stroke="white" stroke-width="2.5"/>
+<text x="105" y="96.8" text-anchor="middle" font-size="17" font-weight="600" fill="#19344d">14,603.8</text>
+<text x="105" y="340.0" text-anchor="middle" font-size="17" font-weight="500" fill="#19344d">V0</text>
+<circle cx="191" cy="157.2" r="6" fill="#2359b5" stroke="white" stroke-width="2.5"/>
+<text x="191" y="123.2" text-anchor="middle" font-size="17" font-weight="600" fill="#19344d">12,400.1</text>
+<text x="191" y="340.0" text-anchor="middle" font-size="17" font-weight="500" fill="#19344d">V4</text>
+<circle cx="277" cy="221.7" r="6" fill="#2359b5" stroke="white" stroke-width="2.5"/>
+<text x="277" y="187.7" text-anchor="middle" font-size="17" font-weight="600" fill="#19344d">7,024.3</text>
+<text x="277" y="340.0" text-anchor="middle" font-size="17" font-weight="500" fill="#19344d">Exp 8</text>
+<circle cx="363" cy="236.1" r="6" fill="#2359b5" stroke="white" stroke-width="2.5"/>
+<text x="363" y="215.1" text-anchor="middle" font-size="17" font-weight="600" fill="#19344d">5,826.0</text>
+<text x="363" y="340.0" text-anchor="middle" font-size="17" font-weight="500" fill="#19344d">Exp 12</text>
+<circle cx="449" cy="237.3" r="6" fill="#2359b5" stroke="white" stroke-width="2.5"/>
+<text x="449" y="216.3" text-anchor="middle" font-size="17" font-weight="600" fill="#19344d">5,726.4</text>
+<text x="449" y="340.0" text-anchor="middle" font-size="17" font-weight="500" fill="#19344d">Exp 22</text>
+<circle cx="535" cy="246.1" r="6" fill="#2359b5" stroke="white" stroke-width="2.5"/>
+<text x="535" y="225.1" text-anchor="middle" font-size="17" font-weight="600" fill="#19344d">4,989.00</text>
+<text x="535" y="340.0" text-anchor="middle" font-size="17" font-weight="500" fill="#19344d">Exp 28</text>
+<circle cx="621" cy="249.4" r="6" fill="#2359b5" stroke="white" stroke-width="2.5"/>
+<text x="621" y="228.4" text-anchor="middle" font-size="17" font-weight="600" fill="#19344d">4,720.5</text>
+<text x="621" y="340.0" text-anchor="middle" font-size="17" font-weight="500" fill="#19344d">Exp 38</text>
+<circle cx="707" cy="249.9" r="6" fill="#2359b5" stroke="white" stroke-width="2.5"/>
+<text x="707" y="228.9" text-anchor="middle" font-size="17" font-weight="600" fill="#19344d">4,675.4</text>
+<text x="707" y="340.0" text-anchor="middle" font-size="17" font-weight="500" fill="#19344d">Exp 43</text>
+<circle cx="793" cy="249.9" r="6" fill="#2359b5" stroke="white" stroke-width="2.5"/>
+<text x="793" y="228.9" text-anchor="middle" font-size="17" font-weight="600" fill="#19344d">4,675.7</text>
+<text x="793" y="340.0" text-anchor="middle" font-size="17" font-weight="500" fill="#19344d">Exp 45</text>
+<circle cx="879" cy="250.5" r="6" fill="#2359b5" stroke="white" stroke-width="2.5"/>
+<text x="879" y="229.5" text-anchor="middle" font-size="17" font-weight="600" fill="#19344d">4,627.4</text>
+<text x="879" y="340.0" text-anchor="middle" font-size="17" font-weight="500" fill="#19344d">Exp 51</text>
+<circle cx="965" cy="250.0" r="6" fill="#2359b5" stroke="white" stroke-width="2.5"/>
+<text x="965" y="229.0" text-anchor="middle" font-size="17" font-weight="600" fill="#19344d">4,666.8</text>
+<text x="965" y="340.0" text-anchor="middle" font-size="17" font-weight="500" fill="#19344d">Exp 53</text>
+<circle cx="1051" cy="256.9" r="8" fill="#2359b5" stroke="white" stroke-width="2.5"/>
+<text x="1051" y="222.9" text-anchor="middle" font-size="23" font-weight="700" fill="#2359b5">4,091.70</text>
+<text x="1051" y="340.0" text-anchor="middle" font-size="19" font-weight="700" fill="#2359b5">009</text>
+<path d="M34 364 H1122" stroke="#dae3ec"/>
+<text x="34" y="404.0" text-anchor="start" font-size="20" font-weight="500" fill="#495f76">4 轮 × 16 条并发请求，含首轮</text>
+<text x="1115" y="404.0" text-anchor="end" font-size="21" font-weight="650" fill="#2359b5">009  冷启动复测   4,677.85 ms</text>
+</svg>

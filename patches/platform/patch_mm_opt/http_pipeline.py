@@ -82,6 +82,9 @@ def _get_cpp_lib() -> Any:
         lib.rsi_http_submit_batch.restype = ctypes.c_uint64
         lib.rsi_http_wait_batch.argtypes = [ctypes.c_uint64, ctypes.c_int]
         lib.rsi_http_wait_batch.restype = ctypes.c_int
+        if hasattr(lib, "rsi_http_pop_ready"):
+            lib.rsi_http_pop_ready.argtypes = [ctypes.c_uint64, ctypes.c_int]
+            lib.rsi_http_pop_ready.restype = ctypes.c_int
         lib.rsi_http_get_item.argtypes = [
             ctypes.c_uint64,
             ctypes.c_int,
@@ -423,18 +426,109 @@ def _submit_cpp_groups(
             return False
         submitted.append((bid, [(u, im, sp) for (u, im, sp, _) in grp]))
 
-    with _state_lock:
-        for bid, entries in submitted:
-            _cpp_batch_rem[bid] = len(entries)
-            for idx, (url, image_mode, sp) in enumerate(entries):
-                _events.pop(sp, None)
-                _cpp_batches[sp] = (bid, idx, image_mode, url)
-                if register_prefetch:
-                    dq = _prefetched_by_url.get(url)
-                    if dq is None:
-                        dq = deque()
-                        _prefetched_by_url[url] = dq
-                    dq.append((sp, now))
+    has_stream = hasattr(lib, "rsi_http_pop_ready")
+    if has_stream:
+        stream_tasks: list[tuple[int, list[tuple[str, str | None, str, threading.Event]]]] = []
+        with _state_lock:
+            for bid, entries in submitted:
+                s_entries: list[tuple[str, str | None, str, threading.Event]] = []
+                for idx, (url, image_mode, sp) in enumerate(entries):
+                    ev = _events.get(sp)
+                    if ev is None:
+                        ev = threading.Event()
+                        _events[sp] = ev
+                    s_entries.append((url, image_mode, sp, ev))
+                    if register_prefetch:
+                        dq = _prefetched_by_url.get(url)
+                        if dq is None:
+                            dq = deque()
+                            _prefetched_by_url[url] = dq
+                        dq.append((sp, now))
+                stream_tasks.append((bid, s_entries))
+
+        def _stream_cpp_batch(bid_local: int, s_entries_local: list[tuple[str, str | None, str, threading.Event]]) -> None:
+            cfg = _get_cfg()
+            client = get_sidecar_client()
+            done_set: set[int] = set()
+            try:
+                while len(done_set) < len(s_entries_local):
+                    idx = int(lib.rsi_http_pop_ready(bid_local, 30000))
+                    if idx == -1:
+                        break
+                    if idx < 0 or idx >= len(s_entries_local):
+                        continue
+                    done_set.add(idx)
+                    _u, im, sp, ev = s_entries_local[idx]
+                    ok = ctypes.c_int(0)
+                    w = ctypes.c_int(0)
+                    h = ctypes.c_int(0)
+                    ptr = ctypes.c_void_p(0)
+                    ln = ctypes.c_size_t(0)
+                    got = lib.rsi_http_get_item(
+                        bid_local, idx,
+                        ctypes.byref(ok), ctypes.byref(w), ctypes.byref(h),
+                        ctypes.byref(ptr), ctypes.byref(ln),
+                    )
+                    if got and ok.value and ptr.value and ln.value > 0:
+                        raw_bytes = ctypes.string_at(ptr.value, ln.value)
+                        w0, h0 = int(w.value), int(h.value)
+                        if w0 <= 0 or h0 <= 0:
+                            w0, h0 = _parse_header_size_fast(raw_bytes)
+                        rh0, rw0 = _smart_resize(
+                            h0, w0,
+                            factor=cfg.factor,
+                            min_pixels=cfg.shortest_edge,
+                            max_pixels=cfg.longest_edge,
+                        )
+                        pushed = False
+                        if client is not None and client.is_alive():
+                            pushed = client.submit_v9_background(
+                                url="__no_reply__",
+                                raw_bytes=raw_bytes,
+                                image_mode=im,
+                                save_path=sp,
+                            )
+                        if pushed:
+                            npy_path = sp + (".pv.raw" if _RAW_SHM else ".pv.npy")
+                            _set_result(
+                                sp,
+                                {
+                                    "ok": True,
+                                    "save_path": sp,
+                                    "npy_path": npy_path,
+                                    "grid_thw": [1, rh0 // cfg.patch_size, rw0 // cfg.patch_size],
+                                    "image_hw": [h0, w0],
+                                },
+                                ev,
+                            )
+                        else:
+                            _set_result(sp, {"ok": False, "save_path": sp, "error": "Sidecar ZMQ push failed"}, ev)
+                    else:
+                        _set_result(sp, {"ok": False, "save_path": sp, "error": "C++ epoll HTTP fetch failed"}, ev)
+            except Exception as exc:
+                logger.warning("[patch_mm_opt.http_pipeline] Stream C++ batch error: %s", exc)
+            finally:
+                for i_rem, (_u, _im, sp, ev) in enumerate(s_entries_local):
+                    if i_rem not in done_set:
+                        _set_result(sp, {"ok": False, "save_path": sp, "error": "C++ stream incomplete"}, ev)
+                lib.rsi_http_free_batch(bid_local)
+
+        ex = _get_io_executor()
+        for bid_local, s_entries_local in stream_tasks:
+            ex.submit(_stream_cpp_batch, bid_local, s_entries_local)
+    else:
+        with _state_lock:
+            for bid, entries in submitted:
+                _cpp_batch_rem[bid] = len(entries)
+                for idx, (url, image_mode, sp) in enumerate(entries):
+                    _events.pop(sp, None)
+                    _cpp_batches[sp] = (bid, idx, image_mode, url)
+                    if register_prefetch:
+                        dq = _prefetched_by_url.get(url)
+                        if dq is None:
+                            dq = deque()
+                            _prefetched_by_url[url] = dq
+                        dq.append((sp, now))
 
     if not _logged_cpp_hit:
         _logged_cpp_hit = True

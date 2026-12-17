@@ -20,6 +20,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <memory>
@@ -31,7 +32,23 @@
 
 namespace {
 
-static constexpr int kMaxSocksPerHost = 16;
+static int get_max_socks_per_host() {
+    static int val = []() {
+        const char* s = std::getenv("RSI_CPP_HTTP_SOCKS");
+        int v = s ? std::atoi(s) : 4;
+        return std::max(1, std::min(32, v));
+    }();
+    return val;
+}
+
+static int get_max_pipe_depth() {
+    static int val = []() {
+        const char* s = std::getenv("RSI_CPP_HTTP_PIPE_DEPTH");
+        int v = s ? std::atoi(s) : 4;
+        return std::max(1, std::min(16, v));
+    }();
+    return val;
+}
 
 // Pure C++ EXIF-aware JPEG (W, H) parser (~1us, 100% identical to PIL exif_transpose).
 // Returns false for non-JPEG (PNG/WebP/etc.) so Python cleanly falls back to PIL.
@@ -126,6 +143,7 @@ struct FetchBatch {
     std::atomic<int> remaining{0};
     std::mutex mu;
     std::condition_variable cv;
+    std::deque<int> ready_indices;
     bool done{false};
 };
 
@@ -140,8 +158,7 @@ struct Conn {
     int port{80};
     std::string key;
     bool connecting{false};
-    bool busy{false};
-    TaskRef cur;
+    std::deque<TaskRef> inflight;
     std::string send_buf;
     size_t send_off{0};
     std::vector<uint8_t> recv_buf;
@@ -149,6 +166,7 @@ struct Conn {
     int64_t content_len{-1};
     bool conn_close{false};
     bool bad_status{false};
+    bool busy() const { return !inflight.empty(); }
 };
 
 static int create_nonblocking_sock(const std::string& host, int port, bool& in_progress) {
@@ -226,6 +244,30 @@ public:
         return batch->id;
     }
 
+    int pop_ready(uint64_t id, int timeout_ms) {
+        std::shared_ptr<FetchBatch> batch;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = batches_.find(id);
+            if (it == batches_.end()) return -1;
+            batch = it->second;
+        }
+        std::unique_lock<std::mutex> lk(batch->mu);
+        auto pred = [&]() { return !batch->ready_indices.empty() || batch->done; };
+        if (!pred()) {
+            if (timeout_ms <= 0) return -2;
+            if (!batch->cv.wait_for(lk, std::chrono::milliseconds(timeout_ms), pred)) {
+                return -2;
+            }
+        }
+        if (!batch->ready_indices.empty()) {
+            int idx = batch->ready_indices.front();
+            batch->ready_indices.pop_front();
+            return idx;
+        }
+        return -1;
+    }
+
     int wait_batch(uint64_t id, int timeout_ms) {
         std::shared_ptr<FetchBatch> batch;
         {
@@ -276,11 +318,14 @@ private:
                 item.h = h;
             }
         }
-        if (tr.batch->remaining.fetch_sub(1) == 1) {
+        {
             std::lock_guard<std::mutex> lk(tr.batch->mu);
-            tr.batch->done = true;
-            tr.batch->cv.notify_all();
+            tr.batch->ready_indices.push_back(tr.idx);
+            if (tr.batch->remaining.fetch_sub(1) == 1) {
+                tr.batch->done = true;
+            }
         }
+        tr.batch->cv.notify_all();
     }
 
     void mod_epoll(Conn* c, uint32_t events) {
@@ -297,7 +342,7 @@ private:
             c->fd = -1;
         }
         c->connecting = false;
-        c->busy = false;
+        c->inflight.clear();
         c->send_buf.clear();
         c->send_off = 0;
         c->recv_buf.clear();
@@ -308,31 +353,25 @@ private:
     }
 
     void fail_or_retry(Conn* c) {
-        TaskRef tr = std::move(c->cur);
+        std::deque<TaskRef> rem = std::move(c->inflight);
         close_conn(c);
-        if (!tr.batch) return;
-        auto& item = tr.batch->items[tr.idx];
-        if (item.retries < 1) {
-            item.retries += 1;
-            item.body.clear();
-            local_pending_.push_front(std::move(tr));
-        } else {
-            finish_task(tr, false);
+        while (!rem.empty()) {
+            TaskRef tr = std::move(rem.back());
+            rem.pop_back();
+            if (!tr.batch) continue;
+            auto& item = tr.batch->items[tr.idx];
+            if (item.retries < 2) {
+                item.retries += 1;
+                item.body.clear();
+                local_pending_.push_front(std::move(tr));
+            } else {
+                finish_task(tr, false);
+            }
         }
     }
 
-    void start_on_conn(Conn* c, TaskRef tr) {
+    void enqueue_on_conn(Conn* c, TaskRef tr) {
         auto& item = tr.batch->items[tr.idx];
-        c->busy = true;
-        c->cur = std::move(tr);
-        c->recv_buf.clear();
-        c->hdr_end = 0;
-        c->content_len = -1;
-        c->conn_close = false;
-        c->bad_status = false;
-
-        c->send_buf.clear();
-        c->send_buf.reserve(128 + item.path.size());
         c->send_buf += "GET ";
         c->send_buf += item.path;
         c->send_buf += " HTTP/1.1\r\nHost: ";
@@ -342,9 +381,13 @@ private:
             c->send_buf += std::to_string(item.port);
         }
         c->send_buf += "\r\nConnection: keep-alive\r\n\r\n";
-        c->send_off = 0;
+        c->inflight.push_back(std::move(tr));
+    }
 
+    void flush_conn(Conn* c) {
+        if (c->inflight.empty()) return;
         if (c->fd < 0) {
+            const auto& item = c->inflight.front().batch->items[c->inflight.front().idx];
             bool in_prog = false;
             int fd = create_nonblocking_sock(item.host, item.port, in_prog);
             if (fd < 0) {
@@ -357,8 +400,7 @@ private:
             ev.events = EPOLLIN | EPOLLOUT | EPOLLRDHUP;
             ev.data.ptr = c;
             epoll_ctl(epfd_, EPOLL_CTL_ADD, c->fd, &ev);
-        } else {
-            // Try immediate write on keep-alive socket!
+        } else if (!c->connecting && c->send_off < c->send_buf.size()) {
             try_write(c);
         }
     }
@@ -377,22 +419,21 @@ private:
                 return;
             }
         }
+        c->send_buf.clear();
+        c->send_off = 0;
         mod_epoll(c, EPOLLIN | EPOLLRDHUP);
     }
 
     void try_read(Conn* c) {
         uint8_t tmp[65536];
+        bool got_eof = false;
         while (true) {
             ssize_t n = recv(c->fd, tmp, sizeof(tmp), 0);
             if (n > 0) {
                 c->recv_buf.insert(c->recv_buf.end(), tmp, tmp + n);
             } else if (n == 0) {
-                // EOF
-                if (c->content_len >= 0 && c->recv_buf.size() >= c->hdr_end + static_cast<size_t>(c->content_len)) {
-                    break;
-                }
-                fail_or_retry(c);
-                return;
+                got_eof = true;
+                break;
             } else {
                 if (errno == EAGAIN || errno == EWOULDBLOCK) break;
                 fail_or_retry(c);
@@ -400,61 +441,79 @@ private:
             }
         }
 
-        if (c->content_len < 0) {
-            const uint8_t* d = c->recv_buf.data();
-            size_t sz = c->recv_buf.size();
-            for (size_t i = 0; i + 3 < sz; ++i) {
-                if (d[i] == '\r' && d[i + 1] == '\n' && d[i + 2] == '\r' && d[i + 3] == '\n') {
-                    c->hdr_end = i + 4;
-                    std::string hdr(reinterpret_cast<const char*>(d), i);
-                    // Check status 200
-                    size_t sp1 = hdr.find(' ');
-                    if (sp1 == std::string::npos || hdr.compare(sp1 + 1, 3, "200") != 0) {
-                        c->bad_status = true;
-                    }
-                    // Parse headers
-                    size_t pos = hdr.find("\r\n");
-                    while (pos != std::string::npos) {
-                        size_t next = hdr.find("\r\n", pos + 2);
-                        std::string ln = (next == std::string::npos)
-                                             ? hdr.substr(pos + 2)
-                                             : hdr.substr(pos + 2, next - pos - 2);
-                        std::string low = ln;
-                        std::transform(low.begin(), low.end(), low.begin(),
-                                       [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
-                        if (low.rfind("content-length:", 0) == 0) {
-                            c->content_len = std::strtoll(ln.c_str() + 15, nullptr, 10);
-                        } else if (low.rfind("connection:", 0) == 0 && low.find("close") != std::string::npos) {
-                            c->conn_close = true;
+        while (!c->inflight.empty()) {
+            if (c->content_len < 0) {
+                const uint8_t* d = c->recv_buf.data();
+                size_t sz = c->recv_buf.size();
+                for (size_t i = 0; i + 3 < sz; ++i) {
+                    if (d[i] == '\r' && d[i + 1] == '\n' && d[i + 2] == '\r' && d[i + 3] == '\n') {
+                        c->hdr_end = i + 4;
+                        std::string hdr(reinterpret_cast<const char*>(d), i);
+                        size_t sp1 = hdr.find(' ');
+                        if (sp1 == std::string::npos || hdr.compare(sp1 + 1, 3, "200") != 0) {
+                            c->bad_status = true;
                         }
-                        pos = next;
+                        size_t pos = hdr.find("\r\n");
+                        while (pos != std::string::npos) {
+                            size_t next = hdr.find("\r\n", pos + 2);
+                            std::string ln = (next == std::string::npos)
+                                                 ? hdr.substr(pos + 2)
+                                                 : hdr.substr(pos + 2, next - pos - 2);
+                            std::string low = ln;
+                            std::transform(low.begin(), low.end(), low.begin(),
+                                           [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+                            if (low.rfind("content-length:", 0) == 0) {
+                                c->content_len = std::strtoll(ln.c_str() + 15, nullptr, 10);
+                            } else if (low.rfind("connection:", 0) == 0 && low.find("close") != std::string::npos) {
+                                c->conn_close = true;
+                            }
+                            pos = next;
+                        }
+                        break;
                     }
-                    break;
+                }
+                if (c->hdr_end > 0 && (c->bad_status || c->content_len < 0)) {
+                    fail_or_retry(c);
+                    return;
                 }
             }
-            if (c->hdr_end > 0 && (c->bad_status || c->content_len < 0)) {
-                fail_or_retry(c);
-                return;
-            }
-        }
 
-        if (c->hdr_end > 0 && c->content_len >= 0) {
-            size_t need = c->hdr_end + static_cast<size_t>(c->content_len);
-            if (c->recv_buf.size() >= need) {
-                TaskRef tr = std::move(c->cur);
-                auto& item = tr.batch->items[tr.idx];
-                item.body.assign(c->recv_buf.begin() + static_cast<ptrdiff_t>(c->hdr_end),
-                                 c->recv_buf.begin() + static_cast<ptrdiff_t>(need));
-                bool need_close = c->conn_close || (c->recv_buf.size() > need);
-                c->busy = false;
-                c->recv_buf.clear();
-                c->hdr_end = 0;
-                c->content_len = -1;
-                if (need_close) {
-                    close_conn(c);
+            if (c->hdr_end > 0 && c->content_len >= 0) {
+                size_t need = c->hdr_end + static_cast<size_t>(c->content_len);
+                if (c->recv_buf.size() >= need) {
+                    TaskRef tr = std::move(c->inflight.front());
+                    c->inflight.pop_front();
+                    auto& item = tr.batch->items[tr.idx];
+                    item.body.assign(c->recv_buf.begin() + static_cast<ptrdiff_t>(c->hdr_end),
+                                     c->recv_buf.begin() + static_cast<ptrdiff_t>(need));
+                    bool need_close = c->conn_close;
+                    if (c->recv_buf.size() == need) {
+                        c->recv_buf.clear();
+                    } else {
+                        c->recv_buf.erase(c->recv_buf.begin(), c->recv_buf.begin() + static_cast<ptrdiff_t>(need));
+                    }
+                    c->hdr_end = 0;
+                    c->content_len = -1;
+                    c->conn_close = false;
+                    c->bad_status = false;
+                    finish_task(tr, true);
+                    if (need_close) {
+                        if (!c->inflight.empty()) {
+                            fail_or_retry(c);
+                        } else {
+                            close_conn(c);
+                        }
+                        return;
+                    }
+                    continue;
                 }
-                finish_task(tr, true);
             }
+            break;
+        }
+        if (got_eof && !c->inflight.empty()) {
+            fail_or_retry(c);
+        } else if (got_eof) {
+            close_conn(c);
         }
     }
 
@@ -466,40 +525,51 @@ private:
                 pending_.pop_front();
             }
         }
+        const int max_socks = get_max_socks_per_host();
+        const int max_pipe = get_max_pipe_depth();
+        std::vector<Conn*> touched;
         while (!local_pending_.empty()) {
             auto& tr = local_pending_.front();
             auto& item = tr.batch->items[tr.idx];
             std::string key = item.host + ":" + std::to_string(item.port);
             auto& vec = pool_[key];
 
-            // Prefer an already-connected idle keep-alive socket!
+            // Ensure up to max_socks connections exist before pipelining >1 deep!
             Conn* chosen = nullptr;
+            size_t best_depth = static_cast<size_t>(max_pipe);
             for (auto& up : vec) {
-                if (!up->busy && up->fd >= 0) {
+                if (up->inflight.size() < best_depth && up->fd >= 0) {
+                    best_depth = up->inflight.size();
                     chosen = up.get();
-                    break;
                 }
             }
-            if (!chosen) {
-                for (auto& up : vec) {
-                    if (!up->busy) {
-                        chosen = up.get();
-                        break;
-                    }
-                }
-            }
-            if (!chosen && static_cast<int>(vec.size()) < kMaxSocksPerHost) {
+            if ((!chosen || best_depth > 0) && static_cast<int>(vec.size()) < max_socks) {
                 auto up = std::make_unique<Conn>();
                 up->host = item.host;
                 up->port = item.port;
                 up->key = key;
                 chosen = up.get();
+                best_depth = 0;
                 vec.push_back(std::move(up));
             }
-            if (!chosen) break;  // All 16 sockets for this host are busy; wait for epoll!
+            if (!chosen) {
+                for (auto& up : vec) {
+                    if (up->inflight.size() < best_depth) {
+                        best_depth = up->inflight.size();
+                        chosen = up.get();
+                    }
+                }
+            }
+            if (!chosen) break;
             TaskRef moved = std::move(local_pending_.front());
             local_pending_.pop_front();
-            start_on_conn(chosen, std::move(moved));
+            enqueue_on_conn(chosen, std::move(moved));
+            if (std::find(touched.begin(), touched.end(), chosen) == touched.end()) {
+                touched.push_back(chosen);
+            }
+        }
+        for (Conn* c : touched) {
+            flush_conn(c);
         }
     }
 
@@ -516,8 +586,7 @@ private:
                 }
                 Conn* c = static_cast<Conn*>(events[i].data.ptr);
                 uint32_t ev = events[i].events;
-                if (!c->busy) {
-                    // Idle keep-alive socket got closed by server
+                if (!c->busy()) {
                     if (ev & (EPOLLERR | EPOLLHUP | EPOLLRDHUP | EPOLLIN)) {
                         close_conn(c);
                     }
@@ -536,10 +605,10 @@ private:
                     }
                     c->connecting = false;
                 }
-                if (c->busy && (ev & EPOLLOUT) && c->send_off < c->send_buf.size()) {
+                if (c->busy() && (ev & EPOLLOUT) && c->send_off < c->send_buf.size()) {
                     try_write(c);
                 }
-                if (c->busy && (ev & (EPOLLIN | EPOLLRDHUP))) {
+                if (c->busy() && (ev & (EPOLLIN | EPOLLRDHUP))) {
                     try_read(c);
                 }
             }
@@ -573,6 +642,11 @@ extern "C" {
 uint64_t rsi_http_submit_batch(const char* host, int port, int n, const char** paths) {
     if (!host || n <= 0 || !paths) return 0;
     return get_engine().submit_batch(host, port, n, paths);
+}
+
+int rsi_http_pop_ready(uint64_t batch_id, int timeout_ms) {
+    if (batch_id == 0) return -1;
+    return get_engine().pop_ready(batch_id, timeout_ms);
 }
 
 int rsi_http_wait_batch(uint64_t batch_id, int timeout_ms) {

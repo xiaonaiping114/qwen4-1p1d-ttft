@@ -53,6 +53,7 @@ _PATCHED = False
 # Per-(device, Hv, D, P) persistent init buffers & per-(T, P) metadata cache (ZERO per-layer host/alloc overhead!)
 _INIT_BUF_CACHE: dict[tuple[str, int, int, int], torch.Tensor] = {}
 _INIT_ZERO_BUF_CACHE: dict[tuple[str, int, int, int], torch.Tensor] = {}
+_CAPTURED_GDN_WS_CACHE: dict[tuple[str, int, int, int, int, int], tuple[torch.Tensor, ...]] = {}
 _GDN_WS_CACHE: dict[tuple[str, int, int, int, int, int], tuple[torch.Tensor, ...]] = {}
 _EYE_CACHE: dict[tuple[str, int, int], torch.Tensor] = {}
 _ZERO_U_CACHE: dict[tuple[str, int, int, torch.dtype], torch.Tensor] = {}
@@ -167,24 +168,44 @@ def _get_init_zero_buf(dev: torch.device, hv: int, d: int, p_splits: int) -> tor
 def _get_gdn_ws(
     dev: torch.device, hk: int, hv: int, d: int, total_t: int, t_out: int, dtype: torch.dtype
 ) -> tuple[torch.Tensor, ...]:
-    """Single reusable scratch workspace across all 30 GDN layers on this stream (ZERO per-layer NPU allocs!)."""
+    """Single reusable scratch workspace across all 30 GDN layers on this stream (ZERO per-layer NPU allocs!).
+
+    Workspaces allocated during ACLGraph capture (or matching captured static sizes) live in
+    `_CAPTURED_GDN_WS_CACHE` and are NEVER evicted so eager multi-length batches (e.g. MME / LPT)
+    can never free memory referenced by a captured ACLGraph!
+    """
     key = (str(dev), hk, hv, d, total_t, t_out)
+    ws = _CAPTURED_GDN_WS_CACHE.get(key)
+    if ws is not None:
+        return ws
+    in_cap = _GDN_TLS_IN_CAPTURE
+    if not in_cap:
+        try:
+            in_cap = bool(torch.npu.is_current_stream_capturing())
+        except Exception:
+            in_cap = False
     ws = _GDN_WS_CACHE.get(key)
-    if ws is None:
-        if len(_GDN_WS_CACHE) >= 4:
-            _GDN_WS_CACHE.clear()
-        ws = (
-            torch.empty((1, hk, total_t, d), dtype=dtype, device=dev),
-            torch.empty((1, hk, total_t, d), dtype=dtype, device=dev),
-            torch.empty((1, hv, total_t, d), dtype=dtype, device=dev),
-            torch.empty((1, hv, total_t), dtype=torch.float32, device=dev),
-            torch.empty((1, hv, total_t), dtype=dtype, device=dev),
-            torch.empty((1, hk, t_out, d), dtype=dtype, device=dev),
-            torch.empty((1, hk, t_out, d), dtype=dtype, device=dev),
-            torch.empty((1, hv, t_out, d), dtype=dtype, device=dev),
-            torch.empty((1, hv, t_out, d), dtype=dtype, device=dev),
-            torch.empty((1, hv, t_out), dtype=torch.float32, device=dev),
-        )
+    if ws is not None:
+        if in_cap:
+            _CAPTURED_GDN_WS_CACHE[key] = ws
+        return ws
+    if not in_cap and len(_GDN_WS_CACHE) >= 4:
+        _GDN_WS_CACHE.clear()
+    ws = (
+        torch.empty((1, hk, total_t, d), dtype=dtype, device=dev),
+        torch.empty((1, hk, total_t, d), dtype=dtype, device=dev),
+        torch.empty((1, hv, total_t, d), dtype=dtype, device=dev),
+        torch.empty((1, hv, total_t), dtype=torch.float32, device=dev),
+        torch.empty((1, hv, total_t), dtype=dtype, device=dev),
+        torch.empty((1, hk, t_out, d), dtype=dtype, device=dev),
+        torch.empty((1, hk, t_out, d), dtype=dtype, device=dev),
+        torch.empty((1, hv, t_out, d), dtype=dtype, device=dev),
+        torch.empty((1, hv, t_out, d), dtype=dtype, device=dev),
+        torch.empty((1, hv, t_out), dtype=torch.float32, device=dev),
+    )
+    if in_cap:
+        _CAPTURED_GDN_WS_CACHE[key] = ws
+    else:
         _GDN_WS_CACHE[key] = ws
     return ws
 

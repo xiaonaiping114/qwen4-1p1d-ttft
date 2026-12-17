@@ -326,21 +326,21 @@ def _install_cpu_render_profiler() -> None:
             return res
 
         def _prof_apply(self, inputs, timing_ctx):
-            if cnt[0] >= 6:
+            if cnt[0] >= 5:
                 return orig_apply(self, inputs, timing_ctx)
+            cnt[0] += 1
             t0 = time.perf_counter()
             out = orig_apply(self, inputs, timing_ctx)
             t1 = time.perf_counter()
-            # timing_ctx.stats holds exact sub-stage durations recorded by BaseMultiModalProcessor!
             stats = getattr(timing_ctx, "stats", None) or getattr(timing_ctx, "_timings", None) or {}
             print(
-                f"[RSI_CPU_PROF] MMProcessor.apply: total={(t1-t0)*1000:.2f}ms toks={len(out.get('prompt_token_ids', ()))} stats={stats}",
+                f"[RSI_CPU_PROF] MMProcessor.apply #{cnt[0]}: total={(t1-t0)*1000:.2f}ms toks={len(out.get('prompt_token_ids', ()))} stats={stats}",
                 flush=True,
             )
             return out
 
         def _prof_chf(self, inputs, timing_ctx):
-            if cnt[0] >= 6:
+            if cnt[0] >= 5:
                 return orig_chf(self, inputs, timing_ctx)
             t0 = time.perf_counter()
             r = orig_chf(self, inputs, timing_ctx)
@@ -353,7 +353,7 @@ def _install_cpu_render_profiler() -> None:
             return r
 
         def _prof_apu(self, *a, **kw):
-            if cnt[0] >= 6:
+            if cnt[0] >= 5:
                 return orig_apu(self, *a, **kw)
             t0 = time.perf_counter()
             r = orig_apu(self, *a, **kw)
@@ -365,6 +365,95 @@ def _install_cpu_render_profiler() -> None:
         BaseMultiModalProcessor.apply = _prof_apply  # type: ignore[assignment]
         BaseMultiModalProcessor._cached_apply_hf_processor = _prof_chf  # type: ignore[assignment]
         BaseMultiModalProcessor._maybe_apply_prompt_updates = _prof_apu  # type: ignore[assignment]
+
+        # Also log 5-shot microsecond host split across render_chat_request + AsyncLLM.add_request + generate!
+        try:
+            from vllm.entrypoints.openai.chat_completion.serving import OpenAIServingChat
+            from vllm.v1.engine.async_llm import AsyncLLM
+
+            hcnt = [0]
+            if not getattr(OpenAIServingChat.render_chat_request, "_rsi_hprof", False):
+                _orig_rcr = OpenAIServingChat.render_chat_request
+
+                async def _prof_rcr(self, *a, **kw):
+                    if hcnt[0] >= 5:
+                        return await _orig_rcr(self, *a, **kw)
+                    t0 = time.perf_counter()
+                    r = await _orig_rcr(self, *a, **kw)
+                    print(f"[RSI_HOST_PROF] render_chat_request #{hcnt[0]+1}: {(time.perf_counter()-t0)*1000:.2f}ms", flush=True)
+                    return r
+
+                _prof_rcr._rsi_hprof = True  # type: ignore[attr-defined]
+                OpenAIServingChat.render_chat_request = _prof_rcr  # type: ignore[assignment]
+
+            if not getattr(AsyncLLM.add_request, "_rsi_hprof", False):
+                _orig_ar = AsyncLLM.add_request
+
+                async def _prof_ar(self, *a, **kw):
+                    if hcnt[0] >= 5:
+                        return await _orig_ar(self, *a, **kw)
+                    hcnt[0] += 1
+                    idx = hcnt[0]
+                    t0 = time.perf_counter()
+                    q = await _orig_ar(self, *a, **kw)
+                    t1 = time.perf_counter()
+                    print(f"[RSI_HOST_PROF] AsyncLLM.add_request #{idx}: {(t1-t0)*1000:.2f}ms", flush=True)
+                    return q
+
+                _prof_ar._rsi_hprof = True  # type: ignore[attr-defined]
+                AsyncLLM.add_request = _prof_ar  # type: ignore[assignment]
+
+            # Sub-stage breakdown of render_messages_async + input_processor.process_inputs + core_client.add_request_async (first 5 only!)
+            try:
+                from vllm_ascend.patch.platform._qwen4_frontend import Qwen4Renderer
+                from vllm.v1.engine.input_processor import InputProcessor
+                from vllm.v1.engine.core_client import AsyncMPClient
+
+                if not getattr(Qwen4Renderer.render_messages_async, "_rsi_hprof", False):
+                    _orig_rma = Qwen4Renderer.render_messages_async
+
+                    async def _prof_rma(self, *a, **kw):
+                        if hcnt[0] >= 5:
+                            return await _orig_rma(self, *a, **kw)
+                        t0 = time.perf_counter()
+                        r = await _orig_rma(self, *a, **kw)
+                        print(f"[RSI_HOST_PROF]   render_messages_async: {(time.perf_counter()-t0)*1000:.2f}ms", flush=True)
+                        return r
+
+                    _prof_rma._rsi_hprof = True  # type: ignore[attr-defined]
+                    Qwen4Renderer.render_messages_async = _prof_rma  # type: ignore[assignment]
+
+                if not getattr(InputProcessor.process_inputs, "_rsi_hprof", False):
+                    _orig_pi = InputProcessor.process_inputs
+
+                    def _prof_pi(self, *a, **kw):
+                        if hcnt[0] >= 5:
+                            return _orig_pi(self, *a, **kw)
+                        t0 = time.perf_counter()
+                        r = _orig_pi(self, *a, **kw)
+                        print(f"[RSI_HOST_PROF]   InputProcessor.process_inputs: {(time.perf_counter()-t0)*1000:.2f}ms", flush=True)
+                        return r
+
+                    _prof_pi._rsi_hprof = True  # type: ignore[attr-defined]
+                    InputProcessor.process_inputs = _prof_pi  # type: ignore[assignment]
+
+                if not getattr(AsyncMPClient.add_request_async, "_rsi_hprof", False):
+                    _orig_ara = AsyncMPClient.add_request_async
+
+                    async def _prof_ara(self, *a, **kw):
+                        if hcnt[0] >= 5:
+                            return await _orig_ara(self, *a, **kw)
+                        t0 = time.perf_counter()
+                        r = await _orig_ara(self, *a, **kw)
+                        print(f"[RSI_HOST_PROF]   AsyncMPClient.add_request_async: {(time.perf_counter()-t0)*1000:.2f}ms", flush=True)
+                        return r
+
+                    _prof_ara._rsi_hprof = True  # type: ignore[attr-defined]
+                    AsyncMPClient.add_request_async = _prof_ara  # type: ignore[assignment]
+            except Exception:
+                pass
+        except Exception:
+            pass
     except Exception:
         pass
 

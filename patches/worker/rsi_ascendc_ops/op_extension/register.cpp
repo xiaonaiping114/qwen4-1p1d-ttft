@@ -125,6 +125,18 @@ std::tuple<at::Tensor, at::Tensor> hc_down_silu_inject_meta(
     return {at::empty_symint({rows, lowrank}, down.options()), at::empty_symint({rows, hc_count}, down.options())};
 }
 
+at::Tensor hc_gate_mix_int8_meta(
+    const at::Tensor& norm_q, const at::Tensor& norm_scale, const at::Tensor& gate, int64_t hc_count) {
+    return at::empty_symint({norm_q.sym_size(0), norm_q.sym_size(1) / hc_count}, gate.options());
+}
+
+void p2p_hccs_rs_hc_combine_norm_int8_out_meta(
+    const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
+    at::Tensor&, at::Tensor&, at::Tensor&, double, int64_t, bool) {}
+
+void p2p_hccs_hc_gate_mix_ag_from_int8_out_meta(
+    const at::Tensor&, const at::Tensor&, const at::Tensor&, at::Tensor&, at::Tensor&, int64_t) {}
+
 at::Tensor hc_gate_mix_meta(
     const at::Tensor& x,
     const at::Tensor& gate,
@@ -284,6 +296,8 @@ at::Tensor vit_unpad128_to_72_meta(const at::Tensor& in_pad) {
     outSizes.back() = 72;
     return at::empty(outSizes, in_pad.options());
 }
+
+void store_qsa_rows_i64_meta(at::Tensor&, const at::Tensor&, const at::Tensor&) {}
 
 void store_qsa_rows_bf16_meta(
     at::Tensor& cache,
@@ -459,6 +473,16 @@ void p2p_hccs_allgather_i32_as_i16_zigzag_out_meta(
     const std::vector<int64_t>& seg2_starts,
     const std::vector<int64_t>& seg2_lens) {}
 
+void p2p_hccs_allgather_i32_as_i16_zigzag_sub_out_meta(
+    const at::Tensor& local_compact,
+    at::Tensor& compact_sub,
+    const std::vector<int64_t>& seg1_starts,
+    const std::vector<int64_t>& seg1_lens,
+    const std::vector<int64_t>& seg2_starts,
+    const std::vector<int64_t>& seg2_lens,
+    int64_t blk,
+    int64_t total_rows) {}
+
 void gdn_proj_conv_silu_gating_bnsd_dyn_out_meta(
     const at::Tensor& packed_qkvzba,
     const at::Tensor& conv_w,
@@ -550,8 +574,8 @@ std::tuple<at::Tensor, at::Tensor> se_swiglu_gate_split_meta(
     int64_t gate_col) {
     c10::SymInt M = mg.sym_size(0);
     auto ga = at::empty_symint({M, c10::SymInt(inter_dim)}, mg.options());
-    auto rt = (router_dim > 0) ? at::empty_symint({M, c10::SymInt(router_dim)}, mg.options())
-                               : at::empty({0}, mg.options());
+    auto rt = (router_dim > 0) ? at::empty_symint({M, c10::SymInt(router_dim)}, mg.options().dtype(at::kFloat))
+                               : at::empty({0}, mg.options().dtype(at::kFloat));
     return {ga, rt};
 }
 
@@ -583,6 +607,9 @@ TORCH_LIBRARY(rsi_ascendc, m) {
     m.def("hc_combine_norm(Tensor residual, Tensor block_output, Tensor injection, "
           "Tensor gamma_plus_1, float eps, int hc_count, bool has_combine) -> (Tensor, Tensor)");
     m.def("hc_down_silu_inject(Tensor down, int lowrank, int hc_count, bool has_inject) -> (Tensor, Tensor)");
+    m.def("hc_gate_mix_int8(Tensor norm_q, Tensor norm_scale, Tensor gate, int hc_count) -> Tensor");
+    m.def("p2p_hccs_rs_hc_combine_norm_int8_out(Tensor x_full_bf16, Tensor shared_add_bf16, Tensor residual, Tensor injection, Tensor gamma_plus_1, Tensor(a!) comb_out, Tensor(b!) norm_q_out, Tensor(c!) norm_scale_out, float eps, int hc_count, bool has_shared_add) -> ()");
+    m.def("p2p_hccs_hc_gate_mix_ag_from_int8_out(Tensor norm_q, Tensor norm_scale, Tensor gate_bf16, Tensor(a!) out_q, Tensor(b!) out_scale, int hc_count) -> ()");
     m.def("hc_gate_mix(Tensor x, Tensor gate, int hc_count) -> Tensor");
     m.def("hc_gate_mix_quant(Tensor x, Tensor gate, int hc_count, bool write_bf16) -> (Tensor, Tensor, Tensor)");
     m.def("dequant_sum_hc_combine_norm(Tensor residual, Tensor q_recv, Tensor s_recv, "
@@ -600,6 +627,7 @@ TORCH_LIBRARY(rsi_ascendc, m) {
     m.def("qsa_compress_norm_mrope_store(Tensor raw_keys, Tensor raw_positions, Tensor state_cache, Tensor rope_cache, Tensor state_table, Tensor token_to_req, Tensor query_start_loc, Tensor logical_positions, Tensor compressed_slots, Tensor norm_weight, Tensor rotary_cache, Tensor(a!) compressed_cache, bool load_rope_positions, float norm_eps) -> ()");
     m.def("vit_qkv_rope_pad128(Tensor qkv, Tensor cos, Tensor sin, int num_heads) -> (Tensor, Tensor, Tensor)");
     m.def("vit_unpad128_to_72(Tensor in_pad) -> Tensor");
+    m.def("store_qsa_rows_i64(Tensor(a!) cache, Tensor slot_mapping, Tensor rows) -> ()");
     m.def("store_qsa_rows_bf16(Tensor(a!) cache, Tensor slots, Tensor rows) -> ()");
     m.def("p2p_hccs_init_local(int slot_bytes) -> str", &rsi_ascendc::p2p_hccs_init_local_torch);
     m.def("p2p_hccs_import_peers(str[] peer_keys, int my_rank) -> bool", &rsi_ascendc::p2p_hccs_import_peers_torch);
@@ -625,6 +653,7 @@ TORCH_LIBRARY(rsi_ascendc, m) {
     m.def("gdn_proj_conv_silu_gating_bnsd_out(Tensor packed_qkvzba, Tensor conv_w, Tensor conv_b, Tensor a_log, Tensor dt_bias, Tensor init_conv, Tensor(a!) q_out, Tensor(b!) k_out, Tensor(c!) v_out, Tensor(d!) g_out, Tensor(e!) b_out, int qkvz_cols, int hk, int hv, int d, bool has_bias, bool has_init) -> ()");
     m.def("gdn_p2_pack_5_out(Tensor qn, Tensor kn, Tensor ww, Tensor uu, Tensor gcs, Tensor(a!) q_out, Tensor(b!) k_out, Tensor(c!) w_out, Tensor(d!) u_out, Tensor(e!) g_out, int t1) -> ()");
     m.def("p2p_hccs_allgather_i32_as_i16_zigzag_out(Tensor local_compact, Tensor(a!) out, int[] seg1_starts, int[] seg1_lens, int[] seg2_starts, int[] seg2_lens) -> ()");
+    m.def("p2p_hccs_allgather_i32_as_i16_zigzag_sub_out(Tensor local_compact, Tensor(a!) compact_sub, int[] seg1_starts, int[] seg1_lens, int[] seg2_starts, int[] seg2_lens, int blk, int total_rows) -> ()");
     m.def("gdn_proj_conv_silu_gating_bnsd_dyn_out(Tensor packed_qkvzba, Tensor conv_w, Tensor conv_b, Tensor a_log, Tensor dt_bias, Tensor dyn_meta, Tensor(f!) conv_state, Tensor(a!) q_out, Tensor(b!) k_out, Tensor(c!) v_out, Tensor(d!) g_out, Tensor(e!) b_out, int qkvz_cols, int hk, int hv, int d, bool has_bias) -> ()");
     m.def("gdn_o_bnsd_gated_rmsnorm_quant_dyn_out(Tensor ob, Tensor packed_qkvzba, Tensor weight, Tensor dyn_meta, Tensor final_state, Tensor(c!) ssm_state, Tensor(a!) out_q, Tensor(b!) out_s, int z_col_off, float eps, int act_id) -> ()");
     m.def("split_qkv_rmsnorm_mrope_gate_out(Tensor qkv, Tensor q_weight, Tensor k_weight, Tensor cos_sin, Tensor positions, Tensor(a!) gate_output, float eps, float weight_offset, int sec_t, int sec_h, int sec_w, bool is_interleaved) -> (Tensor, Tensor, Tensor)");
@@ -651,6 +680,9 @@ TORCH_LIBRARY_IMPL(rsi_ascendc, PrivateUse1, m) {
     m.impl("ple_conv_prefill", TORCH_FN(rsi_ascendc::ple_conv_prefill_torch));
     m.impl("hc_combine_norm", TORCH_FN(rsi_ascendc::hc_combine_norm_torch));
     m.impl("hc_down_silu_inject", TORCH_FN(rsi_ascendc::hc_down_silu_inject_torch));
+    m.impl("hc_gate_mix_int8", TORCH_FN(rsi_ascendc::hc_gate_mix_int8_torch));
+    m.impl("p2p_hccs_rs_hc_combine_norm_int8_out", TORCH_FN(rsi_ascendc::p2p_hccs_rs_hc_combine_norm_int8_out_torch));
+    m.impl("p2p_hccs_hc_gate_mix_ag_from_int8_out", TORCH_FN(rsi_ascendc::p2p_hccs_hc_gate_mix_ag_from_int8_out_torch));
     m.impl("hc_gate_mix", TORCH_FN(rsi_ascendc::hc_gate_mix_torch));
     m.impl("hc_gate_mix_quant", TORCH_FN(rsi_ascendc::hc_gate_mix_quant_torch));
     m.impl("dequant_sum_hc_combine_norm", TORCH_FN(rsi_ascendc::dequant_sum_hc_combine_norm_torch));
@@ -666,6 +698,7 @@ TORCH_LIBRARY_IMPL(rsi_ascendc, PrivateUse1, m) {
     m.impl("qsa_compress_norm_mrope_store", TORCH_FN(rsi_ascendc::qsa_compress_norm_mrope_store_torch));
     m.impl("vit_qkv_rope_pad128", TORCH_FN(rsi_ascendc::vit_qkv_rope_pad128_torch));
     m.impl("vit_unpad128_to_72", TORCH_FN(rsi_ascendc::vit_unpad128_to_72_torch));
+    m.impl("store_qsa_rows_i64", TORCH_FN(rsi_ascendc::store_qsa_rows_i64_torch));
     m.impl("store_qsa_rows_bf16", TORCH_FN(rsi_ascendc::store_qsa_rows_bf16_torch));
     m.impl("p2p_hccs_allgather_bytes", TORCH_FN(rsi_ascendc::p2p_hccs_allgather_bytes_torch));
     m.impl("p2p_hccs_allgather_int8_dequant", TORCH_FN(rsi_ascendc::p2p_hccs_allgather_int8_dequant_torch));
@@ -689,6 +722,7 @@ TORCH_LIBRARY_IMPL(rsi_ascendc, PrivateUse1, m) {
     m.impl("gdn_proj_conv_silu_gating_bnsd_out", TORCH_FN(rsi_ascendc::gdn_proj_conv_silu_gating_bnsd_out_torch));
     m.impl("gdn_p2_pack_5_out", TORCH_FN(rsi_ascendc::gdn_p2_pack_5_out_torch));
     m.impl("p2p_hccs_allgather_i32_as_i16_zigzag_out", TORCH_FN(rsi_ascendc::p2p_hccs_allgather_i32_as_i16_zigzag_out_torch));
+    m.impl("p2p_hccs_allgather_i32_as_i16_zigzag_sub_out", TORCH_FN(rsi_ascendc::p2p_hccs_allgather_i32_as_i16_zigzag_sub_out_torch));
     m.impl("gdn_proj_conv_silu_gating_bnsd_dyn_out", TORCH_FN(rsi_ascendc::gdn_proj_conv_silu_gating_bnsd_dyn_out_torch));
     m.impl("gdn_o_bnsd_gated_rmsnorm_quant_dyn_out", TORCH_FN(rsi_ascendc::gdn_o_bnsd_gated_rmsnorm_quant_dyn_out_torch));
     m.impl("split_qkv_rmsnorm_mrope_gate_out", TORCH_FN(rsi_ascendc::split_qkv_rmsnorm_mrope_gate_out_torch));
@@ -715,6 +749,9 @@ TORCH_LIBRARY_IMPL(rsi_ascendc, Meta, m) {
     m.impl("ple_conv_prefill", &ple_conv_prefill_meta);
     m.impl("hc_combine_norm", &hc_combine_norm_meta);
     m.impl("hc_down_silu_inject", &hc_down_silu_inject_meta);
+    m.impl("hc_gate_mix_int8", &hc_gate_mix_int8_meta);
+    m.impl("p2p_hccs_rs_hc_combine_norm_int8_out", &p2p_hccs_rs_hc_combine_norm_int8_out_meta);
+    m.impl("p2p_hccs_hc_gate_mix_ag_from_int8_out", &p2p_hccs_hc_gate_mix_ag_from_int8_out_meta);
     m.impl("hc_gate_mix", &hc_gate_mix_meta);
     m.impl("hc_gate_mix_quant", &hc_gate_mix_quant_meta);
     m.impl("dequant_sum_hc_combine_norm", &dequant_sum_hc_combine_norm_meta);
@@ -730,6 +767,7 @@ TORCH_LIBRARY_IMPL(rsi_ascendc, Meta, m) {
     m.impl("qsa_compress_norm_mrope_store", &qsa_compress_norm_mrope_store_meta);
     m.impl("vit_qkv_rope_pad128", &vit_qkv_rope_pad128_meta);
     m.impl("vit_unpad128_to_72", &vit_unpad128_to_72_meta);
+    m.impl("store_qsa_rows_i64", &store_qsa_rows_i64_meta);
     m.impl("store_qsa_rows_bf16", &store_qsa_rows_bf16_meta);
     m.impl("p2p_hccs_allgather_bytes", &p2p_hccs_allgather_bytes_meta);
     m.impl("p2p_hccs_allgather_int8_dequant", &p2p_hccs_allgather_int8_dequant_meta);
@@ -753,6 +791,7 @@ TORCH_LIBRARY_IMPL(rsi_ascendc, Meta, m) {
     m.impl("gdn_proj_conv_silu_gating_bnsd_out", &gdn_proj_conv_silu_gating_bnsd_out_meta);
     m.impl("gdn_p2_pack_5_out", &gdn_p2_pack_5_out_meta);
     m.impl("p2p_hccs_allgather_i32_as_i16_zigzag_out", &p2p_hccs_allgather_i32_as_i16_zigzag_out_meta);
+    m.impl("p2p_hccs_allgather_i32_as_i16_zigzag_sub_out", &p2p_hccs_allgather_i32_as_i16_zigzag_sub_out_meta);
     m.impl("gdn_proj_conv_silu_gating_bnsd_dyn_out", &gdn_proj_conv_silu_gating_bnsd_dyn_out_meta);
     m.impl("gdn_o_bnsd_gated_rmsnorm_quant_dyn_out", &gdn_o_bnsd_gated_rmsnorm_quant_dyn_out_meta);
     m.impl("split_qkv_rmsnorm_mrope_gate_out", &split_qkv_rmsnorm_mrope_gate_out_meta);

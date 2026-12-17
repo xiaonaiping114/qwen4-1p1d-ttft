@@ -190,6 +190,8 @@ def apply() -> None:
                         idx = rendered.find("\n", tgt, min(n, tgt + 1024))
                         if idx != -1:
                             cut = idx + 1
+                            while cut < n and rendered[cut] == "\n":
+                                cut += 1
                         else:
                             idx = rendered.find("。", tgt, min(n, tgt + 1024))
                             if idx != -1:
