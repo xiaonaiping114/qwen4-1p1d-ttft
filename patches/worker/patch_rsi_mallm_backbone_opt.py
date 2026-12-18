@@ -683,7 +683,7 @@ def _apply_merged_se_router_prep() -> None:
                         or gu is None
                         or dn is None
                         or se.multistream_overlap
-                        or se.parallel_mode() is not SharedExpertParallelMode.SEQUENCE_PARALLEL_SEDP
+                        or se.parallel_mode() not in (SharedExpertParallelMode.SEQUENCE_PARALLEL_SEDP, SharedExpertParallelMode.TENSOR_PARALLEL)
                         or se._select_mlp_path() is not SharedExpertMLPPath.LINEAR_WRAPPER
                         or not isinstance(getattr(layer, "act_fn", None), (SiluAndMul, AscendSiluAndMul))
                         or getattr(gu, "bias", None) is not None

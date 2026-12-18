@@ -95,6 +95,22 @@ def _get_cpp_lib() -> Any:
             ctypes.POINTER(ctypes.c_size_t),
         ]
         lib.rsi_http_get_item.restype = ctypes.c_int
+        if hasattr(lib, "rsi_http_submit_batch_decode"):
+            lib.rsi_http_submit_batch_decode.argtypes = [
+                ctypes.c_char_p, ctypes.c_int, ctypes.c_int,
+                ctypes.POINTER(ctypes.c_char_p), ctypes.POINTER(ctypes.c_char_p),
+            ]
+            lib.rsi_http_submit_batch_decode.restype = ctypes.c_uint64
+        if hasattr(lib, "rsi_http_get_item_ex"):
+            lib.rsi_http_get_item_ex.argtypes = [
+                ctypes.c_uint64, ctypes.c_int,
+                ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+                ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+                ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_size_t),
+            ]
+            lib.rsi_http_get_item_ex.restype = ctypes.c_int
+        if hasattr(lib, "rsi_http_has_cpp_jpeg_decode"):
+            lib.rsi_http_has_cpp_jpeg_decode.restype = ctypes.c_int
         lib.rsi_http_free_batch.argtypes = [ctypes.c_uint64]
         _cpp_lib = lib
         logger.info("[patch_mm_opt.http_pipeline] Loaded Zero-GIL C++17 16-Socket epoll HTTP engine: %s", so_path)
@@ -419,7 +435,21 @@ def _submit_cpp_groups(
     for (host, port), grp in groups.items():
         n = len(grp)
         c_paths = (ctypes.c_char_p * n)(*(rp.encode("utf-8") for (_, _, _, rp) in grp))
-        bid = int(lib.rsi_http_submit_batch(host.encode("utf-8"), int(port), n, c_paths))
+        use_cpp_dec = (
+            os.environ.get("RSI_CPP_JPEG_DECODE", "0") == "1"
+            and _RAW_SHM
+            and hasattr(lib, "rsi_http_submit_batch_decode")
+            and hasattr(lib, "rsi_http_get_item_ex")
+            and hasattr(lib, "rsi_http_has_cpp_jpeg_decode")
+            and int(lib.rsi_http_has_cpp_jpeg_decode()) == 1
+        )
+        if use_cpp_dec:
+            c_raws = (ctypes.c_char_p * n)(
+                *((sp + ".pv.raw").encode("utf-8") if (im in (None, "RGB")) else b"" for (_, im, sp, _) in grp)
+            )
+            bid = int(lib.rsi_http_submit_batch_decode(host.encode("utf-8"), int(port), n, c_paths, c_raws))
+        else:
+            bid = int(lib.rsi_http_submit_batch(host.encode("utf-8"), int(port), n, c_paths))
         if bid == 0:
             for prev_bid, _ in submitted:
                 lib.rsi_http_free_batch(prev_bid)
@@ -464,12 +494,42 @@ def _submit_cpp_groups(
                     h = ctypes.c_int(0)
                     ptr = ctypes.c_void_p(0)
                     ln = ctypes.c_size_t(0)
-                    got = lib.rsi_http_get_item(
-                        bid_local, idx,
-                        ctypes.byref(ok), ctypes.byref(w), ctypes.byref(h),
-                        ctypes.byref(ptr), ctypes.byref(ln),
-                    )
-                    if got and ok.value and ptr.value and ln.value > 0:
+                    dic = ctypes.c_int(0)
+                    if hasattr(lib, "rsi_http_get_item_ex"):
+                        got = lib.rsi_http_get_item_ex(
+                            bid_local, idx,
+                            ctypes.byref(ok), ctypes.byref(w), ctypes.byref(h),
+                            ctypes.byref(dic), ctypes.byref(ptr), ctypes.byref(ln),
+                        )
+                    else:
+                        got = lib.rsi_http_get_item(
+                            bid_local, idx,
+                            ctypes.byref(ok), ctypes.byref(w), ctypes.byref(h),
+                            ctypes.byref(ptr), ctypes.byref(ln),
+                        )
+                    if got and ok.value and dic.value == 1 and w.value > 0 and h.value > 0:
+                        w0, h0 = int(w.value), int(h.value)
+                        rh0, rw0 = _smart_resize(
+                            h0, w0,
+                            factor=cfg.factor,
+                            min_pixels=cfg.shortest_edge,
+                            max_pixels=cfg.longest_edge,
+                        )
+                        if not getattr(_stream_cpp_batch, "_logged_cpp_dec", False):
+                            _stream_cpp_batch._logged_cpp_dec = True
+                            logger.info("[patch_mm_opt.http_pipeline] HIT Zero-Copy C++17 16-Thread libjpeg-turbo Direct SHM! w=%d h=%d (ZERO Sidecar ZMQ!)", w0, h0)
+                        _set_result(
+                            sp,
+                            {
+                                "ok": True,
+                                "save_path": sp,
+                                "npy_path": sp + ".pv.raw",
+                                "grid_thw": [1, rh0 // cfg.patch_size, rw0 // cfg.patch_size],
+                                "image_hw": [h0, w0],
+                            },
+                            ev,
+                        )
+                    elif got and ok.value and ptr.value and ln.value > 0:
                         raw_bytes = ctypes.string_at(ptr.value, ln.value)
                         w0, h0 = int(w.value), int(h.value)
                         if w0 <= 0 or h0 <= 0:

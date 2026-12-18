@@ -60,7 +60,7 @@ def apply() -> None:
                     and shared.ndim == 2
                     and routed.shape == shared.shape
                     and gate.shape == (shared.shape[0], 1)
-                    and shared.shape[0] >= 16
+                    and shared.shape[0] >= 1
                     and shared.shape[1] % 16 == 0
                     and shared.stride(1) == 1
                     and routed.stride(1) == 1
@@ -115,7 +115,7 @@ def apply() -> None:
                     and mixed_ba.dtype == torch.bfloat16
                     and mixed_qkvz.ndim == 2
                     and mixed_ba.ndim == 2
-                    and mixed_qkvz.shape[0] >= 16
+                    and mixed_qkvz.shape[0] >= 1
                     and mixed_qkvz.stride(1) == 1
                     and mixed_ba.stride(1) == 1
                     and qkv_width % 16 == 0
@@ -175,7 +175,7 @@ def apply() -> None:
                     and cos_sin.dtype == torch.bfloat16
                     and tensor.ndim == 3
                     and cos_sin.ndim == 2
-                    and tensor.shape[0] >= 16
+                    and tensor.shape[0] >= 1
                     and tensor.stride(-1) == 1
                     and tensor.shape[2] % 16 == 0
                     and rope_dim > 0
@@ -222,7 +222,7 @@ def apply() -> None:
                     def _rsi_fused_norm_rope(self, tensor: torch.Tensor, norm: torch.nn.Module, positions: torch.Tensor) -> torch.Tensor:
                         cache = self.rotary_emb._match_cos_sin_cache_dtype(tensor)
                         if (
-                            tensor.shape[0] >= 16
+                            tensor.shape[0] >= 1
                             and cache.ndim == 2
                             and cache.shape[0] > 0
                             and cache.stride(-1) == 1
@@ -277,7 +277,7 @@ def apply() -> None:
                         and query.device.type == "npu"
                         and query.dtype == torch.bfloat16
                         and key.dtype == torch.bfloat16
-                        and query.shape[0] >= 16
+                        and query.shape[0] >= 1
                         and query.stride(-1) == 1
                         and key.stride(-1) == 1
                         and self.rotary_dim % 32 == 0
@@ -364,7 +364,7 @@ def apply() -> None:
                     packed_payload is None
                     and source_row_map is None
                     and compress_ratio == 4
-                    and rows >= 16
+                    and rows >= 1
                     and raw_keys.device.type == "npu"
                     and raw_keys.dtype == torch.bfloat16
                     and compressor_state_cache.dtype == torch.bfloat16
@@ -564,7 +564,7 @@ def apply() -> None:
                                         and q_weight.dtype in (torch.bfloat16, torch.float32)
                                         and gate_output.is_contiguous()
                                         and gate_output.dtype == torch.bfloat16
-                                        and int(qkv.shape[0]) >= 64
+                                        and int(qkv.shape[0]) >= 1
                                     ):
                                         if not logged_sqm[0] and int(qkv.shape[0]) >= 1024:
                                             logged_sqm[0] = True
@@ -685,7 +685,7 @@ def apply() -> None:
                             and cache.ndim == 4
                             and cache.stride(3) == 1
                             and slot_mapping.dtype in (torch.int32, torch.int64)
-                            and slot_mapping.numel() >= 16
+                            and slot_mapping.numel() >= 1
                         ):
                             c_view = cache
                             r_view = rows
@@ -711,7 +711,7 @@ def apply() -> None:
                             and cache.ndim == 4
                             and cache.stride(3) == 1
                             and slot_mapping.dtype in (torch.int32, torch.int64)
-                            and slot_mapping.numel() >= 16
+                            and slot_mapping.numel() >= 1
                             and hasattr(torch.ops.rsi_ascendc, "store_qsa_rows_i64")
                         ):
                             c_view = cache

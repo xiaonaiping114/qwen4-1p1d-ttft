@@ -4,7 +4,7 @@
 set -euo pipefail
 
 source "$(dirname "$0")/env.sh"
-CFG_FILE="${2:-$RSI_ROOT/config/ag_iter_009_v215_4kalign_mme1930.json}"
+CFG_FILE="${2:-$RSI_ROOT/config/w6_pd_dispatch_cpp.json}"
 
 check_npu_free() {
     # Refuse to launch if ANY NPU process is currently running outside our containers
@@ -38,7 +38,6 @@ start_backend() {
     docker run -d --pull never --name "$name" --init --runtime ascend --privileged \
         --network host --shm-size 96g --log-opt max-size=200m --log-opt max-file=3 \
         "${framework_mounts[@]}" \
-        --mount "type=bind,src=$RSI_ROOT/src/vllm,dst=/vllm-workspace/vllm" \
         --mount "type=bind,src=$RSI_ROOT/config,dst=/rsi/config,readonly" \
         --mount "type=bind,src=$RSI_ROOT/profiling,dst=/rsi/profiling" \
         --mount "type=bind,src=$RSI_ROOT/logs,dst=/rsi/logs" \
@@ -161,6 +160,13 @@ case "${1:-status}" in
             cp "$CFG_FILE" "$RSI_ROOT/config/active.json"
         fi
         framework_mounts=(--mount "type=bind,src=$RSI_ROOT/src/vllm-ascend,dst=/vllm-workspace/vllm-ascend")
+        framework_mounts+=(--mount "type=bind,src=$RSI_ROOT/src/vllm,dst=/vllm-workspace/vllm")
+        wave_mounts=$(python3 "$RSI_ROOT/config/wave6_overlay.py" "$RSI_ROOT/config/active.json" "$RSI_ROOT/src")
+        while IFS= read -r mount; do
+            if [[ -n "$mount" ]]; then
+                framework_mounts+=(--mount "$mount")
+            fi
+        done <<< "$wave_mounts"
         cache_mount=$(python3 "$RSI_ROOT/config/cache_overlay.py" "$RSI_ROOT/config/active.json" "$RSI_ROOT/src")
         if [[ -n "$cache_mount" ]]; then
             framework_mounts+=(--mount "$cache_mount")

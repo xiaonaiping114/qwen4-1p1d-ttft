@@ -38,6 +38,98 @@ _INT8_NORM = os.environ.get("RSI_TEXTGR_INT8_NORM", "0") == "1"
 _PATCHED = False
 
 
+
+def _register_decode_ar_hc_op() -> None:
+    if hasattr(torch.ops.vllm, "rsi_decode_ar_hc_combine_norm"):
+        return
+    try:
+        from vllm.distributed.parallel_state import get_tp_group
+        from vllm.utils.torch_utils import direct_register_custom_op
+
+        logged_hit = [False]
+        logged_fb = [False]
+
+        def rsi_decode_ar_hc_combine_norm(
+            blk_local: torch.Tensor,
+            hidden_states: torch.Tensor,
+            injection: torch.Tensor,
+            gamma_plus_1: torch.Tensor,
+            eps: float,
+            hc_count: int,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            tp_grp = get_tp_group()
+            ws = tp_grp.world_size
+            rows = int(blk_local.shape[0])
+            if (
+                ws == 4
+                and 0 < rows <= 16
+                and blk_local.dtype == torch.bfloat16
+                and hidden_states.dtype == torch.bfloat16
+                and blk_local.shape[1] <= 4096
+                and (blk_local.shape[1] % 16) == 0
+                and hasattr(torch.ops, "rsi_ascendc")
+                and hasattr(torch.ops.rsi_ascendc, "p2p_hccs_allreduce_hc_combine_norm_small_out")
+            ):
+                from vllm_ascend.patch.worker.patch_rsi_p2p_hccs import is_p2p_hccs_ready
+
+                if is_p2p_hccs_ready(ws):
+                    if not logged_hit[0]:
+                        logged_hit[0] = True
+                        logger.info(
+                            "[patch_rsi_textgr_fast] HIT W5 Point E 4-NPU Direct-HCCS Fused AR+HC! shape=%s hc=%d",
+                            tuple(blk_local.shape),
+                            int(hc_count),
+                        )
+                    comb_out = torch.empty_like(hidden_states)
+                    norm_out = torch.empty_like(hidden_states)
+                    torch.ops.rsi_ascendc.p2p_hccs_allreduce_hc_combine_norm_small_out(
+                        blk_local,
+                        hidden_states,
+                        injection,
+                        gamma_plus_1,
+                        comb_out,
+                        norm_out,
+                        float(eps),
+                        int(hc_count),
+                        0,
+                    )
+                    return comb_out, norm_out
+            if not logged_fb[0] and rows > 16:
+                logged_fb[0] = True
+                logger.info(
+                    "[patch_rsi_textgr_fast] W5 Point E auto-fallback to HCCL+HC for T=%d > 16 (zero C16 regression)",
+                    rows,
+                )
+            reduced = tp_grp.all_reduce(blk_local)
+            return torch.ops.rsi_ascendc.hc_combine_norm(
+                hidden_states,
+                reduced,
+                injection,
+                gamma_plus_1,
+                float(eps),
+                int(hc_count),
+                True,
+            )
+
+        def rsi_decode_ar_hc_combine_norm_fake(
+            blk_local: torch.Tensor,
+            hidden_states: torch.Tensor,
+            injection: torch.Tensor,
+            gamma_plus_1: torch.Tensor,
+            eps: float,
+            hc_count: int,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            return torch.empty_like(hidden_states), torch.empty_like(hidden_states)
+
+        direct_register_custom_op(
+            op_name="rsi_decode_ar_hc_combine_norm",
+            op_func=rsi_decode_ar_hc_combine_norm,
+            fake_impl=rsi_decode_ar_hc_combine_norm_fake,
+        )
+        logger.info("[patch_rsi_textgr_fast] Registered W5 ACLGraph-native custom op vllm.rsi_decode_ar_hc_combine_norm")
+    except Exception as exc:
+        logger.warning("[patch_rsi_textgr_fast] Failed to register rsi_decode_ar_hc_combine_norm: %s", exc)
+
 def _register_rs_hc_op() -> None:
     if hasattr(torch.ops.vllm, "rsi_sp_rs_hc_combine_norm"):
         return
@@ -347,15 +439,27 @@ def apply() -> None:
 
         def _rsi_combine_and_mix(self, hidden_states, prev_block_output, prev_injection):
             if getattr(self, "_rsi_tgr_ready", False):
-                combined, normalized = torch.ops.rsi_ascendc.hc_combine_norm(
-                    hidden_states,
-                    prev_block_output,
-                    prev_injection,
-                    self._rsi_gamma_plus_1,
-                    self._rsi_tgr_eps,
-                    self._rsi_tgr_hc,
-                    True,
-                )
+                if getattr(self, "_w5_fused_decode_ar", False) and hasattr(
+                    torch.ops.vllm, "rsi_decode_ar_hc_combine_norm"
+                ):
+                    combined, normalized = torch.ops.vllm.rsi_decode_ar_hc_combine_norm(
+                        prev_block_output,
+                        hidden_states,
+                        prev_injection,
+                        self._rsi_gamma_plus_1,
+                        self._rsi_tgr_eps,
+                        self._rsi_tgr_hc,
+                    )
+                else:
+                    combined, normalized = torch.ops.rsi_ascendc.hc_combine_norm(
+                        hidden_states,
+                        prev_block_output,
+                        prev_injection,
+                        self._rsi_gamma_plus_1,
+                        self._rsi_tgr_eps,
+                        self._rsi_tgr_hc,
+                        True,
+                    )
                 down_out = F.linear(normalized, self._rsi_tgr_down)
                 activated, injection = torch.ops.rsi_ascendc.hc_down_silu_inject(
                     down_out,
@@ -632,6 +736,7 @@ def apply() -> None:
             return combined, q_full, s_full, (injection if self._rsi_tgr_use_combine else None)
 
         _register_rs_hc_op()
+        _register_decode_ar_hc_op()
         _rsi_prepare_textgr_weights._rsi_textgr_fast_patched = True  # type: ignore[attr-defined]
         AscendTGR.prepare_textgr_weights = _rsi_prepare_textgr_weights
         AscendTGR.combine_and_mix = _rsi_combine_and_mix

@@ -476,4 +476,167 @@ void gdn_o_bnsd_p3_gated_rmsnorm_quant_dyn_out_torch(
     double eps,
     int64_t act_id);
 
+void p2p_hccs_allreduce_small_bf16_out_torch(const at::Tensor& x_bf16, at::Tensor& out_bf16, int64_t block_dim);
+at::Tensor p2p_hccs_allreduce_small_bf16_torch(const at::Tensor& x_bf16, int64_t block_dim);
+
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> decode_textgr_fused_bf16_torch(
+    const at::Tensor& residual,
+    const at::Tensor& block_output,
+    const at::Tensor& prev_injection,
+    const at::Tensor& gamma_plus_1,
+    const at::Tensor& w_down,
+    const at::Tensor& w_up_packed,
+    const at::Tensor& workspace,
+    double eps,
+    bool has_combine,
+    bool has_inject);
+
+
+void ngram_context_gather_torch(
+    const at::Tensor& all_token_ids,
+    const at::Tensor& idx_mapping,
+    const at::Tensor& context_end,
+    const at::Tensor& offsets,
+    at::Tensor& out_context,
+    int64_t num_reqs,
+    int64_t num_reqs_padded,
+    int64_t eos_token_id,
+    bool end_by_req);
+
+void mask_zero_eq_torch(
+    at::Tensor& offsets,
+    const at::Tensor& state_indices,
+    int64_t null_val);
+
+at::Tensor searchsorted_right_clamp_torch(
+    const at::Tensor& bounds,
+    const at::Tensor& token_ids);
+
+void token_req_mapping_out_torch(
+    const at::Tensor& query_start_loc,
+    at::Tensor& out,
+    int64_t num_mapped,
+    int64_t num_tokens);
+
+std::tuple<at::Tensor, at::Tensor> gather_draft_sampled_torch(
+    const at::Tensor& input_ids,
+    const at::Tensor& positions,
+    const at::Tensor& logits_indices,
+    const at::Tensor& expanded_idx_mapping,
+    const at::Tensor& expanded_local_pos,
+    const at::Tensor& prefill_len);
+
+void prepare_rope_positions_torch(
+    at::Tensor& positions,
+    const at::Tensor& prefill_positions,
+    const at::Tensor& prefill_delta,
+    const at::Tensor& idx_mapping,
+    const at::Tensor& query_start_loc,
+    const at::Tensor& prefill_lens,
+    const at::Tensor& input_positions,
+    int64_t num_dims,
+    int64_t max_len);
+
+void greedy_finalize_torch(
+    at::Tensor& sampled,
+    at::Tensor& num_sampled,
+    const at::Tensor& local_argmax,
+    const at::Tensor& local_max,
+    const at::Tensor& rejected_step,
+    const at::Tensor& cu_num_logits,
+    int64_t num_blocks);
+
+
+void greedy_argmax_out_torch(
+    const at::Tensor& logits,
+    at::Tensor& pv,
+    at::Tensor& pi,
+    at::Tensor& out);
+
+void compute_slot_mappings_out_torch(
+    const at::Tensor& idx_mapping,
+    const at::Tensor& query_start_loc,
+    const at::Tensor& pos,
+    const at::Tensor& bt_ptrs,
+    const at::Tensor& bt_strides,
+    const at::Tensor& block_sizes,
+    at::Tensor& slot_mappings,
+    const at::Tensor& enabled,
+    int64_t max_num_tokens,
+    int64_t pad_id,
+    bool has_enabled);
+
+void prepare_qsa_lengths_out_torch(
+    const at::Tensor& lengths,
+    const at::Tensor& query_start_loc,
+    at::Tensor& compressed_lengths,
+    at::Tensor& residual_lengths,
+    at::Tensor& cu_seqlens_q,
+    int64_t requests,
+    int64_t rows,
+    int64_t compress_ratio);
+
+void update_draft_inputs_out_torch(
+    at::Tensor& output_draft_tokens,
+    at::Tensor& next_input_hidden_states,
+    at::Tensor& input_ids,
+    at::Tensor& positions,
+    at::Tensor& sample_src_positions,
+    at::Tensor& seq_lens,
+    const at::Tensor& draft_tokens,
+    const at::Tensor& current_draft_step,
+    const at::Tensor& hidden_states,
+    const at::Tensor& max_model_len,
+    int64_t num_reqs,
+    int64_t num_speculative_steps,
+    bool advance_draft_positions);
+
+void p2p_hccs_allreduce_hc_combine_norm_small_out_torch(
+    const at::Tensor& blk_local,
+    const at::Tensor& residual,
+    const at::Tensor& injection,
+    const at::Tensor& gamma_plus_1,
+    at::Tensor& comb_out,
+    at::Tensor& norm_out,
+    double eps,
+    int64_t hc_count,
+    int64_t block_dim);
+
+
+void decode_pre_step_fused_out_torch(
+    const at::Tensor& idx_mapping,
+    const at::Tensor& query_start_loc,
+    const at::Tensor& num_computed_tokens,
+    const at::Tensor& last_sampled_tokens,
+    const at::Tensor& prefill_len,
+    const at::Tensor& req_draft_tokens,
+    const at::Tensor& cu_num_logits,
+    at::Tensor& out_input_ids,
+    at::Tensor& out_positions,
+    at::Tensor& out_seq_lens,
+    at::Tensor& out_logits_indices,
+    at::Tensor& out_exp_idx_mapping,
+    at::Tensor& out_exp_local_pos,
+    at::Tensor& out_is_padding,
+    int64_t num_tokens,
+    int64_t num_tokens_padded,
+    int64_t total_num_logits,
+    int64_t num_new_sampled,
+    bool has_drafts);
+
+void compute_draft_stats_out_torch(
+    const at::Tensor& req_draft_tokens,
+    const at::Tensor& idx_mapping,
+    const at::Tensor& cu_num_logits,
+    at::Tensor& out_drafted,
+    at::Tensor& out_verified,
+    int64_t num_bonus);
+
+void scatter_draft_tokens_out_torch(
+    at::Tensor& req_draft_tokens,
+    const at::Tensor& idx_mapping,
+    at::Tensor& draft_tokens,
+    int64_t num_spec);
+
 }  // namespace rsi_ascendc

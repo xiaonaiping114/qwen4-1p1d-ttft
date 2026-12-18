@@ -90,6 +90,13 @@ def _construct_fast_chat_request(data: dict[str, Any]) -> Any:
         fields["stream"] = False
     if fields.get("request_id") is None:
         fields["request_id"] = uuid.uuid4().hex[:16]
+    so = fields.get("stream_options")
+    if isinstance(so, dict):
+        from vllm.entrypoints.generate.base.protocol import StreamOptions
+        fields["stream_options"] = StreamOptions.model_construct(
+            include_usage=bool(so.get("include_usage", False)),
+            continuous_usage_stats=bool(so.get("continuous_usage_stats", False)),
+        )
     fields_set = set(data.keys())
     return ccr_cls.model_construct(_fields_set=fields_set, **fields)
 
@@ -170,8 +177,10 @@ class _RsiFastPrefillAsgiMiddleware:
                 break
         raw_body = chunks[0] if len(chunks) == 1 else b"".join(chunks)
 
-        # Quick byte-level pre-check before JSON parse: only intercept remote-decode non-streaming calls!
-        if b"do_remote_decode" not in raw_body:
+        # Quick byte-level pre-check: intercept BOTH P (do_remote_decode) AND D (do_remote_prefill)!
+        is_p_hint = b"do_remote_decode" in raw_body
+        is_d_hint = b"do_remote_prefill" in raw_body
+        if not is_p_hint and not is_d_hint:
             await self._replay_to_app(scope, raw_body, receive, send)
             return
 
@@ -182,12 +191,15 @@ class _RsiFastPrefillAsgiMiddleware:
             kvp = data.get("kv_transfer_params") if isinstance(data, dict) else None
             if (
                 not isinstance(kvp, dict)
-                or not kvp.get("do_remote_decode")
-                or data.get("stream")
                 or data.get("tools")
                 or data.get("response_format")
                 or data.get("structured_outputs")
             ):
+                await self._replay_to_app(scope, raw_body, receive, send)
+                return
+            is_p_call = bool(kvp.get("do_remote_decode")) and not data.get("stream")
+            is_d_call = bool(kvp.get("do_remote_prefill")) and not is_p_call
+            if not is_p_call and not is_d_call:
                 await self._replay_to_app(scope, raw_body, receive, send)
                 return
 
@@ -231,6 +243,31 @@ class _RsiFastPrefillAsgiMiddleware:
             res = await handler.create_chat_completion(req_obj, raw_req)
             t3 = time.perf_counter()
 
+            if hasattr(res, "__aiter__"):
+                if not getattr(self, "_logged_d_hit", False):
+                    self._logged_d_hit = True
+                    msg = (
+                        f"[patch_rsi_fast_asgi] HIT Zero-Pydantic Raw ASGI+orjson Streaming Fast-Path on D! "
+                        f"parse={(t1 - t0) * 1000.0:.2f}ms construct={(t2 - t1) * 1000.0:.2f}ms "
+                        f"setup={(t3 - t2) * 1000.0:.2f}ms body_bytes={len(raw_body)}"
+                    )
+                    logger.info(msg)
+                    print(msg, flush=True)
+                await send(
+                    {
+                        "type": "http.response.start",
+                        "status": 200,
+                        "headers": [
+                            (b"content-type", b"text/event-stream; charset=utf-8"),
+                            (b"cache-control", b"no-cache"),
+                        ],
+                    }
+                )
+                async for chunk in res:
+                    b = chunk.encode("utf-8") if isinstance(chunk, str) else bytes(chunk)
+                    await send({"type": "http.response.body", "body": b, "more_body": True})
+                await send({"type": "http.response.body", "body": b"", "more_body": False})
+                return
             if isinstance(res, ChatCompletionResponse):
                 payload = _dump_fast_response(res)
                 t4 = time.perf_counter()

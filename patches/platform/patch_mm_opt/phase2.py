@@ -87,6 +87,26 @@ def _load_npy_from_shm(path: str) -> torch.Tensor:
     if not os.path.isfile(path):
         raise FileNotFoundError(f"[patch_mm_opt.phase2] Sidecar .pv.npy missing: {path}")
     if path.endswith(".pv.raw"):
+        try:
+            import ctypes as _ct
+            from . import http_pipeline as _hp
+            _lib = _hp._get_cpp_lib()
+            if _lib is not None and hasattr(_lib, "rsi_read_raw_file"):
+                if not hasattr(_lib, "_w5_raw_sig"):
+                    _lib.rsi_stat_file_size.argtypes = [_ct.c_char_p]
+                    _lib.rsi_stat_file_size.restype = _ct.c_int64
+                    _lib.rsi_read_raw_file.argtypes = [_ct.c_char_p, _ct.c_void_p, _ct.c_size_t]
+                    _lib.rsi_read_raw_file.restype = _ct.c_int64
+                    _lib._w5_raw_sig = True
+                pb = path.encode("utf-8")
+                sz = int(_lib.rsi_stat_file_size(pb))
+                if sz > 0:
+                    t = torch.empty(sz, dtype=torch.uint8)
+                    nread = int(_lib.rsi_read_raw_file(pb, t.data_ptr(), sz))
+                    if nread == sz:
+                        return t
+        except Exception:
+            pass
         arr = np.fromfile(path, dtype=np.uint8)
         return torch.from_numpy(arr)
     arr = np.load(path, allow_pickle=False)
@@ -226,4 +246,9 @@ def apply_phase2_patch() -> None:
 
     EncoderRunner.execute_mm_encoder = _sidecar_execute_mm_encoder
     _PATCHED = True
-    logger.info("[patch_mm_opt.phase2] V2 EncoderRunner.execute_mm_encoder patched (parallel DP-selective /dev/shm load)")
+    try:
+        from . import http_pipeline as _hp_warm
+        _hp_warm._get_cpp_lib()
+    except Exception:
+        pass
+    logger.info("[patch_mm_opt.phase2] V2 EncoderRunner.execute_mm_encoder patched (parallel DP-selective /dev/shm load + C++ prewarmed)")

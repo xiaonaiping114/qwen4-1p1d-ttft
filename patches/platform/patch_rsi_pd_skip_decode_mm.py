@@ -222,30 +222,137 @@ def _install_serving_hook() -> None:
         _orig_reused = getattr(_or_mod, "_reused_prompt_token_ids", None)
         if _orig_reused is not None and not getattr(_orig_reused, "_rsi_pd_skip_wrapped", False):
 
+            _w6_cpp_lib_holder: list[Any] = [False]
+
+            def _get_w6_cpp_lib() -> Any:
+                if _w6_cpp_lib_holder[0] is not False:
+                    return _w6_cpp_lib_holder[0]
+                import ctypes as _ct
+                for so_path in (
+                    "/vllm-workspace/vllm-ascend/vllm_ascend/patch/platform/patch_mm_opt/librsi_http_fast.so",
+                ):
+                    if os.path.isfile(so_path):
+                        try:
+                            lib = _ct.CDLL(so_path)
+                            if hasattr(lib, "rsi_b64_decode_u32_validate"):
+                                lib.rsi_b64_decode_u32_validate.argtypes = [
+                                    _ct.c_char_p, _ct.c_size_t, _ct.c_uint32,
+                                    _ct.c_void_p, _ct.c_size_t, _ct.POINTER(_ct.c_size_t),
+                                ]
+                                lib.rsi_b64_decode_u32_validate.restype = _ct.c_int
+                                _w6_cpp_lib_holder[0] = lib
+                                return lib
+                        except Exception:
+                            pass
+                _w6_cpp_lib_holder[0] = None
+                return None
+
+            def _fast_decode_validate_b64_ids(b64_str: str, vocab_size: int) -> list[int] | None:
+                import ctypes as _ct
+                import numpy as _np
+                try:
+                    _lib = _get_w6_cpp_lib()
+                    if _lib is not None:
+                        b_bytes = b64_str.encode("ascii")
+                        max_ids = (len(b_bytes) * 3) // 16 + 4
+                        arr = _np.empty(max_ids, dtype=_np.uint32)
+                        cnt = _ct.c_size_t(0)
+                        rc = int(_lib.rsi_b64_decode_u32_validate(
+                            b_bytes, len(b_bytes), int(vocab_size),
+                            arr.ctypes.data, max_ids, _ct.byref(cnt),
+                        ))
+                        if rc == 0 and cnt.value > 0:
+                            return arr[:cnt.value].tolist()
+                except Exception:
+                    pass
+                return None
+
             def _rsi_reused_prompt_token_ids(request, renderer, messages=None):
                 kv = getattr(request, "kv_transfer_params", None)
-                if (
-                    isinstance(kv, dict)
-                    and kv.get("do_remote_prefill")
-                    and kv.get("pd_mm_features")
-                    and materialize_prompt_token_ids(kv)
-                ):
-                    # Bypass `has_non_text_content(messages)` check because P forwarded
-                    # compact M-RoPE metadata (`pd_mm_features`) reconstructed in InputProcessor!
-                    if not getattr(_rsi_reused_prompt_token_ids, "_logged_hit", False):
-                        _rsi_reused_prompt_token_ids._logged_hit = True  # type: ignore[attr-defined]
-                        logger.info(
-                            "[patch_rsi_pd_skip_decode_mm] HIT D-side zero-MM/zero-tok bypass! "
-                            "prompt_tokens=%d mm_feats=%d",
-                            len(kv["prompt_token_ids"]),
-                            len(kv["pd_mm_features"]),
-                        )
-                    return _orig_reused(request, renderer, None)
+                if isinstance(kv, dict) and kv.get("do_remote_prefill"):
+                    if not getattr(request, "echo", False) and not getattr(request, "return_prompt_text", False):
+                        b64_str = kv.get("prompt_token_ids_b64")
+                        if isinstance(b64_str, str) and b64_str:
+                            vocab_sz = int(getattr(getattr(renderer, "model_config", None), "get_vocab_size", lambda: 0)())
+                            fast_ids = _fast_decode_validate_b64_ids(b64_str, vocab_sz)
+                            if fast_ids is not None:
+                                kv.pop("prompt_token_ids_b64", None)
+                                kv.pop("prompt_token_ids", None)
+                                if not getattr(_rsi_reused_prompt_token_ids, "_logged_cpp_b64", False):
+                                    _rsi_reused_prompt_token_ids._logged_cpp_b64 = True  # type: ignore[attr-defined]
+                                    print(
+                                        f"[patch_rsi_pd_skip_decode_mm] HIT W5 C++17 single-pass b64+vocab decode! "
+                                        f"prompt_tokens={len(fast_ids)} vocab={vocab_sz}",
+                                        flush=True,
+                                    )
+                                return fast_ids
+                    if kv.get("pd_mm_features") and materialize_prompt_token_ids(kv):
+                        if not getattr(_rsi_reused_prompt_token_ids, "_logged_hit", False):
+                            _rsi_reused_prompt_token_ids._logged_hit = True  # type: ignore[attr-defined]
+                            logger.info(
+                                "[patch_rsi_pd_skip_decode_mm] HIT D-side zero-MM/zero-tok bypass! "
+                                "prompt_tokens=%d mm_feats=%d",
+                                len(kv["prompt_token_ids"]),
+                                len(kv["pd_mm_features"]),
+                            )
+                        return _orig_reused(request, renderer, None)
                 return _orig_reused(request, renderer, messages)
 
             _rsi_reused_prompt_token_ids._rsi_pd_skip_wrapped = True  # type: ignore[attr-defined]
             _or_mod._reused_prompt_token_ids = _rsi_reused_prompt_token_ids  # type: ignore[assignment]
             logger.info("[patch_rsi_pd_skip_decode_mm] Hooked online_renderer._reused_prompt_token_ids (native v0.34 D-side zero-MM/zero-tok bypass)")
+        OnlineRendererCls = getattr(_or_mod, "OnlineRenderer", None)
+        _orig_render_chat = getattr(OnlineRendererCls, "render_chat", None) if OnlineRendererCls is not None else None
+        if _orig_render_chat is not None and not getattr(_orig_render_chat, "_rsi_w6_wrapped", False):
+            from vllm.inputs import tokens_input as _tokens_input
+
+            async def _rsi_w6_render_chat(self, request, *, skip_mm_cache=False, tok_params=None):
+                kv = getattr(request, "kv_transfer_params", None)
+                if (
+                    os.environ.get("RSI_W6_D_RENDER_FAST", "1") == "1"
+                    and isinstance(kv, dict)
+                    and kv.get("do_remote_prefill")
+                    and not self.use_harmony
+                    and not getattr(request, "tools", None)
+                    and not getattr(request, "echo", False)
+                    and not getattr(request, "return_prompt_text", False)
+                    and getattr(request, "chat_template", None) is None
+                ):
+                    b64_str = kv.get("prompt_token_ids_b64")
+                    if isinstance(b64_str, str) and b64_str:
+                        vocab_sz = int(getattr(self.model_config, "get_vocab_size", lambda: 0)())
+                        fast_ids = _fast_decode_validate_b64_ids(b64_str, vocab_sz)
+                        if fast_ids is not None:
+                            kv.pop("prompt_token_ids_b64", None)
+                            kv.pop("prompt_token_ids", None)
+                            engine_input = _tokens_input(
+                                fast_ids, cache_salt=getattr(request, "cache_salt", None)
+                            )
+                            parser = self.parser
+                            if parser is not None and (
+                                parser.always_adjust_request
+                                or parser.reasoning_parser_cls is not None
+                            ):
+                                request_parser = parser(
+                                    self.renderer.get_tokenizer(),
+                                    None,
+                                    model_config=self.model_config,
+                                    chat_template_kwargs=self.effective_chat_template_kwargs(request),
+                                )
+                                request_parser.set_prompt_token_ids(fast_ids)
+                                request_parser.adjust_request(request=request)
+                            if not getattr(_rsi_w6_render_chat, "_logged_hit", False):
+                                _rsi_w6_render_chat._logged_hit = True
+                                print(
+                                    f"[W6 D-Render] HIT Direct C++17 render_chat bypass! toks={len(fast_ids)} vocab={vocab_sz}",
+                                    flush=True,
+                                )
+                            return [], [engine_input]
+                return await _orig_render_chat(self, request, skip_mm_cache=skip_mm_cache, tok_params=tok_params)
+
+            _rsi_w6_render_chat._rsi_w6_wrapped = True
+            OnlineRendererCls.render_chat = _rsi_w6_render_chat
+            logger.info("[patch_rsi_pd_skip_decode_mm] Hooked OnlineRenderer.render_chat (W6 direct C++17 D-side bypass)")
     except Exception as e:
         logger.warning("[patch_rsi_pd_skip_decode_mm] Could not hook online_renderer._reused_prompt_token_ids: %s", e)
 
@@ -272,11 +379,22 @@ def _install_input_processor_and_scheduler_hooks() -> None:
                     if mm_feats:
                         kvp["pd_mm_features"] = serialize_pd_mm_features(mm_feats)
                 elif kvp.get("do_remote_prefill"):
-                    # D-side: reconstruct mm_features for M-RoPE and pop transient keys
+                    # D-side: if P already transferred mrope_position_delta and RSI_D_FAST_MROPE_INIT=1,
+                    # skip reconstructing 16 MultiModalFeatureSpec PyTorch tensors completely!
                     pd_mm = kvp.pop("pd_mm_features", None)
                     kvp.pop("prompt_token_ids", None)
                     kvp.pop("prompt_token_ids_b64", None)
-                    if pd_mm and not getattr(req, "mm_features", None):
+                    if (
+                        os.environ.get("RSI_D_FAST_MROPE_INIT", "0") == "1"
+                        and kvp.get("mrope_position_delta") is not None
+                    ):
+                        if not getattr(_rsi_process_inputs, "_logged_fast_delta", False):
+                            _rsi_process_inputs._logged_fast_delta = True
+                            logger.info(
+                                "[patch_rsi_pd_skip_decode_mm] HIT D-side zero-MM-reconstruct fast delta=%s!",
+                                kvp.get("mrope_position_delta"),
+                            )
+                    elif pd_mm and not getattr(req, "mm_features", None):
                         req.mm_features = deserialize_pd_mm_features(pd_mm)
                 return req
 

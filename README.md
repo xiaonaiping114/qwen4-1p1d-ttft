@@ -1,25 +1,30 @@
-# Qwen4-35B-A3B W4A8 on 8× Ascend 910B1 · 1P1D TTFT Optimization
+# Qwen4-35B-A3B W4A8 on 8× Ascend 910B1 · 1P1D TTFT & TPOT Optimization
 
-**单并发 TTFT 从 1,938.2 ms 降到 423.20 ms（−78.2%），16 并发从 14,603.8 ms 降到 4,091.70 ms（−72.0%）。**
+**Wave 6 单并发 TTFT 为 421.01 ms，TPOT 为 8.14 ms/token。** 与最初的 V0 相比，首 token 延迟下降 78.3%。与上一版 009 相比，首 token 提前 2.19 ms，后续每个 token 的平均耗时降低 17.1%，单请求端到端耗时从 5.44 秒降至 4.57 秒。
 
-默认版本为 [ag_iter_009_v215_4kalign_mme1930](config/ag_iter_009_v215_4kalign_mme1930.json)。单机 4 卡 Prefill + 4 卡 Decode，每个请求包含约 10,000 个文本 token 和 16 张 512 × 512 图片。原图的标题和底部汇总保留了当时的结果，右侧新增节点延伸至 009。点击图片可放大。
+默认配置为 [Wave 6 · w6_pd_dispatch_cpp](config/w6_pd_dispatch_cpp.json)。单机 4 卡 Prefill + 4 卡 Decode，每条请求包含约 10,000 个文本 token 和 16 张 512 × 512 图片，最多生成 512 个 token。
 
-[![单并发平均 TTFT 从 V0 的 1938.2 ms 降至 009 的 423.20 ms](docs/ttft-c1-009.svg)](docs/ttft-c1-009.svg)
+[![单并发演进，Wave 6 平均 TTFT 421.01 ms，TPOT 8.14 ms/token](docs/ttft-c1-wave6.svg)](docs/ttft-c1-wave6.svg)
 
-[![16 并发平均 TTFT 从 V0 的 14603.8 ms 降至 009 的 4091.70 ms](docs/ttft-c16-009.svg)](docs/ttft-c16-009.svg)
+[![16 并发演进，Wave 6 平均 TTFT 4580.27 ms，TPOT 13.22 ms/token](docs/ttft-c16-wave6.svg)](docs/ttft-c16-wave6.svg)
+
+点击图片可放大。原图保留至 009 的全部标注，右侧按实测顺序增加 Wave 系列。纵轴为平均 TTFT，新增节点同时标出 TPOT。
 
 | 版本 | C1 TTFT | C1 TPOT | C16 TTFT | C16 TPOT | C16 输出 | MME 总分 | Exact Acc |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | [V0 基线](config/b3_off_baseline.json) | 1,938.2 | 9.74 | 14,603.8 | 12.19 | 291.8 | 1,920.78 | 77.59% |
 | [Exp 38](config/ttft_38_1p1d_aclgraph_gdn_fastasgi_mtpfix_wave15.json) | 454.4 | 9.92 | 4,720.5 | 13.96 | 521.99 | 1,923.45 | 78.35% |
 | [Exp 43](config/ttft_43_1p1d_fastmeta_mergedse_backbone_wave20.json) | 442.4 | 9.71 | 4,675.4 | 14.03 | 520.44 | 未全测 | 未全测 |
-| **009** | **423.20** | **9.82** | **4,091.70** | **14.60** | **536.85** | **1,930.06** | **77.25%** |
+| [009](config/ag_iter_009_v215_4kalign_mme1930.json) | 423.20 | 9.82 | 4,091.70 | 14.60 | 536.85 | 1,930.06 | 77.25% |
+| Wave 4 | 421.94 | 8.63 | 4,594.83 | 13.25 | 540.68 | 1,836.99 | 76.75% |
+| Wave 5 | 420.85 | 8.61 | 4,597.95 | 13.24 | 535.73 | 1,875.86 | 76.92% |
+| **Wave 6** | **421.01** | **8.14** | **4,580.27** | **13.22** | **547.98** | **1,957.74** | **79.19%** |
 
 C1、C16 分别表示单并发和 16 并发。TTFT 为平均首 token 延迟（ms），TPOT 为首 token 之后每个输出 token 的平均耗时（ms/token），C16 输出为总吞吐量（tok/s）。
 
-**009 的测试条件**　这组数据来自一次完整评测。全量 MME 答对 1,834 / 2,374 题，服务错误和未知答案均为 0。与 V0 相比，总分提高 9.28 分，逐题正确率降低 0.34 个百分点。建议部署前用自己的环境验证精度。
+**16 并发如何比较**　表格包含全部 64 条请求。Wave 6 在服务启动后先跑性能，009 在全量 MME 之后跑性能。Wave 6 首轮平均 TTFT 为 6,211 ms，全量均值比 009 高 488.57 ms。按后三轮计算，Wave 6 平均约 4,036.33 ms，009 约 4,088.33 ms。Wave 6 后三轮扣除轮间等待的吞吐约为 601.77 tok/s。
 
-完成 MME 后，沿用同一服务压测，84 条正式请求全部成功。16 并发 TTFT 取全部 64 条的均值，去掉首轮后约为 4,088.33 ms。[查看分轮结果和历史实验](docs/experiments.md)。
+**为什么默认用 Wave 6**　Wave 5 的单并发 TTFT 快 0.16 ms。Wave 6 的单并发 TPOT 低 0.47 ms/token，全量 MME 答对 1,880 / 2,374 题，服务错误和未知答案均为 0，达到 1,905.8 分的历史门槛。[查看分轮指标、精度和各版改动](docs/experiments.md)。
 
 ## 实验环境
 
@@ -30,7 +35,7 @@ C1、C16 分别表示单并发和 16 并发。TTFT 为平均首 token 延迟（m
 | 推理框架 | vLLM 0.34.0，V2 ModelRunner，vLLM Ascend，MooncakeConnectorV2，AscendC 目标架构 `dav-2201` |
 | 模型 | `Qwen4-35B-A3B-w4a8`，40 层（30 GDN + 10 QSA），256 个专家，BF16 KV，MTP 每步最多 3 个草稿 token，Engram 卸载到 CPU |
 | 并行策略 | P 使用 0–3 卡，D 使用 4–7 卡。两端各 TP4、EP4、DP1、PP1，块大小 1,024，上下文上限 262,144，最多 32 条序列 |
-| 009 | P 每批最多 16,384 token，PIECEWISE 图模式，ViT 按图片并行。D 每批最多 8,192 token，FULL_AND_PIECEWISE。两端关闭前缀缓存和多模态处理器缓存 |
+| Wave 6 | P 每批最多 16,384 token，PIECEWISE 图模式，ViT 按图片并行。D 每批最多 8,192 token，FULL_AND_PIECEWISE。两端关闭前缀缓存和多模态处理器缓存 |
 
 [vLLM Ascend 官方 Qwen4 教程](https://docs.vllm.ai/projects/ascend/zh-cn/latest/tutorials/models/Qwen4-35B-A3B.html) 将该 A2 镜像列为实验性支持。官方参考组合为 HDK 26.2.RC1、CANN 9.3.0、torch_npu 2.10.0.post7、vLLM 0.34.0（`65ada0c4`）和基于 0.34.0rc1 的 vLLM Ascend。镜像标签可能更新，比较结果时请同时记录镜像 ID、权重版本和驱动版本。
 
@@ -47,7 +52,21 @@ C1、C16 分别表示单并发和 16 并发。TTFT 为平均首 token 延迟（m
 
 ## 代码改动
 
-安装脚本把 [platform](patches/platform) 和 [worker](patches/worker) 复制进独立的框架副本，通过两个 `__init__.py` 按环境变量注册补丁。vLLM 源码保持原样。代理、启动脚本、压测和评测工具独立运行。
+[安装脚本](setup.sh) 将补丁、算子和框架放进当前仓库的独立副本。Wave 6 通过 [18 个框架文件的差异补丁](patches/wave6/framework.patch) 接入 vLLM 和 vLLM Ascend。P、D 启动时只读挂载这些文件。基础镜像和外部源码目录保持原样。
+
+### Wave 6 的实现位置
+
+| 环节 | 改动 | 源码 |
+|---|---|---|
+| 请求转发 | P 端首 token 直出，D 端复用输入和首 token | [C++17 代理](proxy/rsi_pd_proxy.cpp) |
+| P 端图片处理 | 16 路 HTTP 预取，16 个解码线程调用 libjpeg，将 RGB 像素按 CHW 布局写入共享内存 | [C++ 取图与解码](patches/platform/patch_mm_opt/rsi_http_fast.cpp) · [流水线](patches/platform/patch_mm_opt/http_pipeline.py) |
+| D 端请求准备 | C++ 将 Base64 解码为 token ID 并校验词表范围，复用 P 端传递的位置偏移 | [输入复用](patches/platform/patch_rsi_pd_skip_decode_mm.py) · [ASGI](patches/platform/patch_rsi_fast_asgi.py) |
+| D 端模型执行 | 在小批量 Decode 上融合 HCCS 归约和 HC，实测日志中 80 处有 77 处启用 | [HCCS](patches/worker/rsi_ascendc_ops/op_kernel/rsi_p2p_hccs_kernel.asc) · [TextGR](patches/worker/patch_rsi_textgr_fast.py) |
+| D 端图外调度 | 将准备输入、统计草稿、回写草稿三组共 25 次下发融合为 3 个 AscendC 核，分别为 7 合 1、10 合 1、8 合 1 | [Wave 6 内核](patches/worker/rsi_ascendc_ops/op_kernel/rsi_w6_dispatch_ops.asc) · [C++ 封装与注册](patches/worker/rsi_ascendc_ops/op_extension) |
+
+[AscendC 算子目录](patches/worker/rsi_ascendc_ops) 含 17 个 `.asc` 文件。构建清单见 [CMakeLists.txt](patches/worker/rsi_ascendc_ops/CMakeLists.txt)。仅 D 端打开 `RSI_W6_FUSED_DISPATCH` 和 `RSI_W6_D_RENDER_FAST`。P、D 都打开 W5 贪心采样和 QSA 长度计算，关闭 W5 槽映射和草稿更新开关。
+
+### 优化历程
 
 | 阶段 | 主要改动及实现位置 | 单并发 TTFT |
 |---|---|---:|
@@ -61,21 +80,25 @@ C1、C16 分别表示单并发和 16 并发。TTFT 为平均首 token 延迟（m
 | Exp 47–51 | 调整 ViT 和 HTTP 并发，隔离图捕获与普通执行的 GDN 工作区，改用 [OpCommand 异步下发](patches/worker/rsi_ascendc_ops/op_extension/rsi_async_dispatch.h) | 426.05 ms |
 | Exp 52–54 | [40 层 LPT v2](config/moe_ep4_lpt_perm_v2.json) 重排专家，评估 QSA 独立图与 [ND 输出投影](patches/worker/patch_rsi_qsa_preag_quant.py) | 429.67 ms |
 | **009** | [V2.15 BF16 算子](patches/worker/rsi_ascendc_ops) 和 [4 KiB 槽对齐](config/cache_overlay.py)，保留 ND 投影，关闭独立 QSA 图及两端 LM head W8A8 | **423.20 ms** |
+| Wave 1–3 | 优化 ViT 同步和 Decode 小批量计算，修复 ASGI 流式处理 | 425.69 ms |
+| Wave 4 | C++ JPEG 解码、元数据与采样融合 | 421.94 ms |
+| Wave 5 | HCCS 归约与 HC 融合、AscendC 贪心采样 | 420.85 ms |
+| **Wave 6** | Decode 图外调度融合和 C++ token 校验 | **421.01 ms** |
 
-### 009 的关键设置
+### Wave 6 沿用的 009 设置
 
 - **缓存布局**　P、D 共用同一个只读 `cache_config.py`。区域对齐按 512 字节与各 dtype 大小的最小公倍数计算，整个槽的分配大小再按至少 4,096 字节向上取整。两端布局必须一致。
-- **算子和通信**　两端设 `RSI_ASYNC_OP_DISPATCH=1`。P 端使用 40 层、每层 256 个专家的 EP4 排列，`RSI_QSA_OPROJ_ND=1`，`RSI_QSA_NPUGRAPH=0`。P 的 PIECEWISE 图仍开启。
-- **精度相关开关**　P、D 均设 `RSI_LM_HEAD_W8A8=0`，P 端另设 `RSI_TEXTGR_INT8_NORM=0` 和 `RSI_OVERLAP_SE_DOWNPROJ=0`。模型权重仍为 W4A8。
+- **算子和通信**　两端设 `RSI_ASYNC_OP_DISPATCH=1`。Wave 6 将 P 端的 40 层 EP4 排列扩展至 D 端，每层 256 个专家。P 端设 `RSI_QSA_OPROJ_ND=1`，`RSI_QSA_NPUGRAPH=0`。P 的 PIECEWISE 图仍开启。
+- **精度相关开关**　P、D 均设 `RSI_LM_HEAD_W8A8=0`，两端同时关闭 `RSI_TEXTGR_INT8_NORM`，P 端另设 `RSI_OVERLAP_SE_DOWNPROJ=0`。模型权重仍为 W4A8。
 - **图片流水线**　P 端 C++ 取图使用 16 条连接、每条深度 1，图片就绪后即可交给 Sidecar。P、D 的 Sidecar 进程数分别为 16 和 8，D 只读图头。
 
-历史各行取阶段末次实测。切换 JSON 会改变运行参数，算子和补丁仍使用当前源码。需要查看上一版代码时，可打开[此前的公开快照](https://github.com/xiaonaiping114/qwen4-1p1d-ttft/tree/fff9564f80204a22cdd40257a88ac89299778ac6)。
+各版历史数据来自原始实验记录。旧配置不挂载 Wave 6 的 18 个框架文件，但仍使用当前仓库编译的算子和公共补丁。如需复现 009，请在新目录使用 [009 源码快照](https://github.com/xiaonaiping114/qwen4-1p1d-ttft/tree/61af022d98f141cf3f596fc75f4d8640375d40f0) 重新编译。
 
 ## 部署与复现
 
 ### 1. 准备独立的八卡环境
 
-宿主机需要 Linux、Bash、Python 3、curl、Docker、Ascend 容器运行时和可用的 `npu-smi`。容器需具备 CANN 编译工具链、CMake、g++、PyTorch、torch_npu、Mooncake、torchvision、pyzmq、aiohttp、pandas、Pillow 和 transformers。请使用可信的专用测试机。后端采用 host 网络、特权容器和 `--trust-remote-code`，HTTP 服务绑定本机回环地址，不应直接对公网开放。
+宿主机需要 Linux、Git、Bash、Python 3、curl、Docker、Ascend 容器运行时和可用的 `npu-smi`。容器需具备 CANN 编译工具链、CMake、g++、PyTorch、torch_npu、Mooncake、torchvision、pyzmq、aiohttp、pandas、Pillow 和 transformers。C++ JPEG 解码依赖镜像中兼容 libjpeg 62 的 64 位 ABI，请使用与实测匹配的镜像。请使用可信的专用测试机。后端采用 host 网络、特权容器和 `--trust-remote-code`，HTTP 服务绑定本机回环地址，不应直接对公网开放。
 
 ```bash
 git clone https://github.com/xiaonaiping114/qwen4-1p1d-ttft.git
@@ -103,26 +126,30 @@ curl -fsS http://127.0.0.1:18510/v1/models
 curl -fsS http://127.0.0.1:8888/count
 ```
 
-[setup.sh](setup.sh) 只需在新目录执行一次。它准备 `src/` 框架副本，编译 `librsi_ascendc_ops.so`、`librsi_http_fast.so` 与 `rsi_pd_proxy`，再生成 2,048 张测试图。已有 `src/` 时会退出。默认启动 009，P、D 均健康后才启动代理。基线用 Python 代理，009、Exp 38 和 Exp 43 用 C++ 代理，带 `--strip-d-messages --reuse-prefilled-tokens`。发布脚本将 C++ 代理放进同镜像的独立 CPU 容器，历史实验在宿主机直接运行它。
+[setup.sh](setup.sh) 只需在新目录执行一次。它准备 `src/` 框架副本，编译 `librsi_ascendc_ops.so`、`librsi_http_fast.so` 与 `rsi_pd_proxy`，再生成 2,048 张测试图。已有 `src/` 时会退出。默认启动 Wave 6，P、D 均健康后才启动代理。基线用 Python 代理，Wave 6、009、Exp 38 和 Exp 43 用 C++ 代理，带 `--strip-d-messages --reuse-prefilled-tokens`。发布脚本将 C++ 代理放进同镜像的独立 CPU 容器，历史实验在宿主机直接运行它。
 
-009 启动时，[启动脚本](config/launch_rsi.sh) 从本地副本 `src/vllm-ascend/vllm_ascend/models/qwen4_exp/cache_config.py` 生成 `src/cache_config_009.py`，只读挂载到 P 和 D。基础文件缺失、替换位置不唯一或已有副本冲突时会停止。若提示哈希与 009 参考文件不同，请检查基础框架版本。旧配置不加载此挂载。已有旧版部署时请另建目录重新编译，避免沿用旧库。
+安装阶段，[补丁脚本](config/wave6_overlay.py) 仅复制所需的 7 个 vLLM 文件和 11 个 vLLM Ascend 文件，在 `src/wave6/` 下应用差异。若 Git 报补丁无法应用，请核对基础源码版本。编译后自动检查 C++ token 解码、词表校验和 JPEG 动态库符号。若已有旧版部署，请另建目录重新编译。
+
+Wave 6 和 009 启动时，[启动脚本](config/launch_rsi.sh) 从本地副本 `src/vllm-ascend/vllm_ascend/models/qwen4_exp/cache_config.py` 生成 `src/cache_config_009.py`，只读挂载到 P 和 D。基础文件缺失、替换位置不唯一或已有副本冲突时会停止。若提示哈希与 009 参考文件不同，请检查基础框架版本。V0 和 Exp 系列不加载这份缓存补丁。
 
 确认模型名为 `Qwen4-35B-A3B`，图像计数为 2,048。启动失败时查看 `docker logs ttft-lab-p`、`docker logs ttft-lab-d` 和 `docker logs ttft-lab-proxy`。检查两端补丁是否加载、图是否捕获，以及是否出现动态库加载失败或回退。
+
+发送首条多模态请求后，在 D 端日志中核对 `W6 Dispatch`、`W6 D-Render` 和 `Point E`。若要逐元素验证三组融合算子，可在独立空闲的 Ascend 测试容器中运行 [调度算子检查](patches/wave6/check_dispatch_npu.py)。脚本使用容器内的 `npu:0` 和默认框架路径下已编译的动态库。
 
 ### 3. 在同一配置上测性能和精度
 
 ```bash
-bash eval/scripts/run_perf.sh iter009 10 20 4 16
+bash eval/scripts/run_perf.sh w6_pd_dispatch_cpp 10 20 4 16
 
 # 已有 MME.tsv 时可跳过下载
 curl -fL https://opencompass.openxlab.space/utils/VLMEval/MME.tsv -o eval/datasets/MME.tsv
-bash eval/scripts/run_mme.sh iter009 16 0
+bash eval/scripts/run_mme.sh w6_pd_dispatch_cpp 16 0
 ```
 
 - **性能数据**由[图片生成器](eval/scripts/gen_images_512.py)和[压测脚本](eval/scripts/mm_perf_eval.py)合成。每请求使用独立文本和 16 张互不重复的 JPEG。文本经模型 tokenizer 校准，整条输入约 14,171 token。`temperature=0`，`max_tokens=512`。先预热 10 条，再串行 20 条，最后分 4 轮各并发 16 条，轮间隔 1 秒。正式请求共 84 条，要求全部成功，前缀缓存命中率为 0%。每次干净启动只做一次正式压测。
 - **指标口径**为代理客户端收到首个非空推理或正文增量的时间。只计正文的延迟另存为 `content_ttft_ms`。16 并发均值涵盖全部 64 条，稳态取后 3 轮。吞吐用生成 token 总数除以该阶段总墙钟时间，含轮间等待。
 - **精度数据**采用 [VLMEvalKit 的 MME.tsv](https://github.com/open-compass/VLMEvalKit/blob/main/vlmeval/dataset/image_yorn.py)，共 14 个任务、2,374 道是非题。[评测脚本](eval/scripts/mme_eval_local.py)关闭思考，最多生成 8 个 token。每项得分为逐题正确率与同图两题全对率之和，所有任务相加得到总分。Exact Acc 单独统计逐题正确率。历史通过标准为全量完成、服务错误为 0、总分至少 1,905.8。
-- **结果检查**查看 `eval/results/perf/perf_iter009.json` 的 `phases.c1` 和 `phases.c16`，核对成功数、`ttft_ms.avg`、输出吞吐及 P/D 缓存计数。若 `/metrics` 抓取失败，零值无法证明没有缓存命中。精度摘要位于 `eval/results/mme/mme_iter009.summary.json`，核对 `rows`、`exact_acc`、`scores.perception + scores.reasoning` 和 `failure_class_counts.pipeline_or_serving_issue`。
+- **结果检查**查看 `eval/results/perf/perf_w6_pd_dispatch_cpp.json` 的 `phases.c1` 和 `phases.c16`，核对成功数、`ttft_ms.avg`、`tpot_ms.avg`、输出吞吐及 P/D 缓存计数。若 `/metrics` 抓取失败，零值无法证明没有缓存命中。精度摘要位于 `eval/results/mme/mme_w6_pd_dispatch_cpp.summary.json`，核对 `rows`、`exact_acc`、`scores.perception + scores.reasoning` 和 `failure_class_counts.pipeline_or_serving_issue`。
 
 ### 4. 切换到 Exp 43 或 V0 基线
 
@@ -148,6 +175,6 @@ python3 -m pip install numpy Pillow requests
 python3 -B patches/test_patches_local.py
 ```
 
-十项检查覆盖语法与配置、CPU 列表、图像预处理、跨实例元数据、性能分析、代理选项、Triton 辅助逻辑、补丁重复安装、009 配置与缓存对齐。发布时已通过这组检查并在本机编译 C++ 代理。AscendC、Linux epoll 动态库、容器部署和八卡结果仍需在目标机验证。
+十一项检查覆盖语法与配置、CPU 列表、图像预处理、跨实例元数据、性能分析、代理选项、Triton 辅助逻辑、补丁重复安装、009 缓存对齐、Wave 6 调度开关及补丁隔离。发布时已通过这组检查并在本机编译 C++ 代理。AscendC、Linux epoll 动态库、容器部署和八卡结果仍需在目标机验证。
 
-仓库只含源码、配置、图表与评测工具。镜像、权重、数据集和逐请求原始结果另行准备。来自 vLLM Ascend 的文件保留原版权头和 [Apache 2.0 文本](docs/third-party/Apache-2.0.txt)。
+仓库只含源码、配置、图表与评测工具。镜像、权重、数据集和逐请求原始结果另行准备。来自 vLLM 和 vLLM Ascend 的文件保留原版权头和 [Apache 2.0 文本](docs/third-party/Apache-2.0.txt)。

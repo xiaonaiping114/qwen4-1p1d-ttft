@@ -361,6 +361,125 @@ extern void launch_rsi_p2p_hccs_hc_gate_mix_ag_from_int8(
     uint64_t slotBytes, uint32_t localRows,
     uint32_t myRank, uint32_t worldSize);
 
+extern void launch_rsi_p2p_hccs_allreduce_small_bf16(
+    uint32_t blockDim, void* stream,
+    void* xInAddr, void* outAddr,
+    uint64_t bufAddr0, uint64_t bufAddr1, uint64_t bufAddr2, uint64_t bufAddr3,
+    uint64_t flagAddr0, uint64_t flagAddr1, uint64_t flagAddr2, uint64_t flagAddr3,
+    uint64_t slotBytes, uint32_t numel,
+    uint32_t myRank, uint32_t worldSize);
+
+extern void launch_rsi_ngram_context_gather(
+    uint32_t blockDim, void* stream,
+    void* allTokenIds, void* idxMapping, void* contextEnd,
+    void* offsets, void* outContext,
+    uint32_t numReqs, uint32_t numReqsPadded, uint32_t K,
+    uint32_t maxLen, int32_t eosTokenId, uint32_t endByReq, uint32_t offsetsIsI64);
+
+extern void launch_rsi_mask_zero_eq(
+    uint32_t blockDim, void* stream,
+    void* offsets, void* stateIndices, int64_t nullVal,
+    uint32_t N, uint32_t offIsI64, uint32_t stIsI64);
+
+extern void launch_rsi_searchsorted_right_clamp(
+    uint32_t blockDim, void* stream,
+    void* bounds, void* tokenIds, void* out,
+    uint32_t numSeqs, uint32_t T, uint32_t bIsI64, uint32_t tIsI64);
+
+extern void launch_rsi_token_req_mapping(
+    uint32_t blockDim, void* stream,
+    void* qsl, void* out,
+    uint32_t numReqs, uint32_t numMapped, uint32_t numTokens);
+
+extern void launch_rsi_gather_draft_sampled(
+    uint32_t blockDim, void* stream,
+    void* inputIds, void* positions, void* logitsIndices,
+    void* expIdxMap, void* expLocalPos, void* prefillLen,
+    void* draftOut, void* posOut,
+    uint32_t numLogits, uint32_t posIsI64, uint32_t idxIsI64);
+
+extern void launch_rsi_prepare_rope_positions(
+    uint32_t blockDim, void* stream,
+    void* positions, void* prefillPositions, void* prefillDelta,
+    void* idxMapping, void* queryStartLoc, void* prefillLens,
+    void* inputPositions,
+    uint32_t numReqs, uint32_t numDims, uint32_t posStride, uint32_t maxLen,
+    uint32_t inPosIsI64, uint32_t outPosIsI64);
+
+extern void launch_rsi_greedy_finalize(
+    uint32_t blockDim, void* stream,
+    void* sampled, void* numSampled,
+    void* localArgmax, void* localMax,
+    void* rejectedStep, void* cuNumLogits,
+    uint32_t numReqs, uint32_t numBlocks,
+    uint32_t sampledStride, uint32_t argmaxStride, uint32_t maxStride);
+
+
+
+extern void launch_rsi_greedy_argmax_partial(
+    uint32_t blockDim, void* stream,
+    void* logits, void* pv, void* pi, void* out,
+    uint32_t rows, uint32_t vocab, uint32_t splitsPerRow, uint32_t isFp32);
+
+extern void launch_rsi_greedy_argmax_finish(
+    uint32_t blockDim, void* stream,
+    void* pv, void* pi, void* out,
+    uint32_t rows, uint32_t splitsPerRow);
+
+extern void launch_rsi_compute_slot_mappings(
+    uint32_t blockDim, void* stream,
+    void* idxMapping, void* queryStartLoc, void* pos,
+    void* btPtrs, void* btStrides, void* blockSizes,
+    void* slotMappings, void* enabled,
+    uint32_t maxNumTokens, uint32_t numGroups, uint32_t numReqs, uint32_t slotStride,
+    int64_t padId, uint32_t posIsI64, uint32_t slotIsI64, uint32_t hasEnabled);
+
+extern void launch_rsi_prepare_qsa_lengths(
+    uint32_t blockDim, void* stream,
+    void* lengths, void* qsl, void* compLen, void* resLen, void* cuSeqlensQ,
+    uint32_t requests, uint32_t rows, uint32_t compressRatio, uint32_t lenIsI64, uint32_t qslIsI64);
+
+extern void launch_rsi_update_draft_inputs(
+    uint32_t blockDim, void* stream,
+    void* outDraftTokens, void* nextHidden, void* inputIds,
+    void* positions, void* sampleSrcPos, void* seqLens,
+    void* draftTokens, void* curStep, void* hidden, void* maxModelLen,
+    uint32_t numReqs, uint32_t outDraftStride, uint32_t nextHiddenStride, uint32_t hiddenStride,
+    uint32_t hiddenSize, uint32_t numSpecSteps, uint32_t advancePos,
+    uint32_t draftIsI64, uint32_t outDraftIsI64);
+
+extern void launch_rsi_p2p_hccs_allreduce_hc_combine_norm_small(
+    uint32_t blockDim, void* stream,
+    void* blkLocalAddr, void* resAddr, void* injAddr, void* gammaAddr,
+    void* combAddr, void* normAddr,
+    uint64_t bufAddr0, uint64_t bufAddr1, uint64_t bufAddr2, uint64_t bufAddr3,
+    uint64_t flagAddr0, uint64_t flagAddr1, uint64_t flagAddr2, uint64_t flagAddr3,
+    uint64_t slotBytes, uint32_t rows, uint32_t hcCount, uint32_t groupDim,
+    float eps, uint32_t weightShared, uint32_t injIsFp32,
+    uint32_t myRank, uint32_t worldSize);
+
+
+extern void launch_rsi_decode_pre_step_fused(
+    uint32_t blockDim, void* stream,
+    void* idxMapping, void* qsl, void* numComputed,
+    void* lastSampled, void* prefillLen, void* reqDraftTokens,
+    void* cuNumLogits, void* outInputIds, void* outPositions,
+    void* outSeqLens, void* outLogitsIndices, void* outExpIdxMap,
+    void* outExpLocalPos, void* outIsPadding,
+    uint32_t numReqs, uint32_t maxSeqLens, uint32_t numTokens, uint32_t numTokensPadded,
+    uint32_t totalNumLogits, uint32_t draftStride, uint32_t numNewSampled, uint32_t hasDrafts);
+
+extern void launch_rsi_compute_draft_stats(
+    uint32_t blockDim, void* stream,
+    void* reqDraftTokens, void* idxMapping, void* cuNumLogits,
+    void* outDrafted, void* outVerified,
+    uint32_t numReqs, uint32_t numSteps, uint32_t draftStride, int32_t numBonus);
+
+extern void launch_rsi_scatter_draft_tokens(
+    uint32_t blockDim, void* stream,
+    void* reqDraftTokens, void* idxMapping, void* draftTokens,
+    uint32_t numReqs, uint32_t totalSteps, uint32_t numSpec, uint32_t reqStride, uint32_t srcStride);
+
 namespace rsi_ascendc {
 
 namespace {
@@ -1578,6 +1697,489 @@ void gdn_o_bnsd_p3_gated_rmsnorm_quant_dyn_out_torch(
         static_cast<uint32_t>(hv), static_cast<uint32_t>(headDim),
         static_cast<float>(eps), static_cast<uint32_t>(act_id), wIsFp32,
         ssmSlotStride, ssmIsFp32);
+}
+
+
+static uint32_t choose_ar_blocks(uint64_t numel, int64_t override_blocks) {
+    if (override_blocks > 0) {
+        uint32_t b = static_cast<uint32_t>(override_blocks);
+        return (b > 48U) ? 48U : b;
+    }
+    if (numel <= 4096ULL) return 8U;
+    if (numel <= 16384ULL) return 16U;
+    if (numel <= 65536ULL) return 32U;
+    return 48U;
+}
+
+void p2p_hccs_allreduce_small_bf16_out_torch(
+    const at::Tensor& x_bf16,
+    at::Tensor& out_bf16,
+    int64_t block_dim) {
+    auto& st = get_p2p_state();
+    TORCH_CHECK(st.peersReady && st.worldSize == 4U, "p2p_hccs worldSize=4 not initialized");
+    at::Tensor xC = x_bf16.is_contiguous() ? x_bf16 : x_bf16.contiguous();
+    TORCH_CHECK(xC.is_privateuseone() && xC.scalar_type() == at::kBFloat16, "x must be NPU bf16");
+    TORCH_CHECK(out_bf16.is_privateuseone() && out_bf16.is_contiguous() && out_bf16.scalar_type() == at::kBFloat16, "out must be contiguous NPU bf16");
+    uint64_t numel = static_cast<uint64_t>(xC.numel());
+    TORCH_CHECK(numel > 0 && (numel % 16ULL) == 0 && (numel * 2ULL) <= st.slotBytes, "invalid numel for p2p allreduce: ", numel);
+    uint32_t bd = choose_ar_blocks(numel, block_dim);
+    rsi_launch_async(
+        "launch_rsi_p2p_hccs_allreduce_small_bf16", launch_rsi_p2p_hccs_allreduce_small_bf16,
+        bd,
+        xC.data_ptr(), out_bf16.data_ptr(),
+        st.peerBase[0], st.peerBase[1], st.peerBase[2], st.peerBase[3],
+        st.peerFlag[0], st.peerFlag[1], st.peerFlag[2], st.peerFlag[3],
+        st.slotBytes, static_cast<uint32_t>(numel),
+        st.myRank, st.worldSize);
+}
+
+at::Tensor p2p_hccs_allreduce_small_bf16_torch(const at::Tensor& x_bf16, int64_t block_dim) {
+    at::Tensor xC = x_bf16.is_contiguous() ? x_bf16 : x_bf16.contiguous();
+    at::Tensor out = at::empty_like(xC);
+    p2p_hccs_allreduce_small_bf16_out_torch(xC, out, block_dim);
+    return out;
+}
+
+
+void ngram_context_gather_torch(
+    const at::Tensor& all_token_ids,
+    const at::Tensor& idx_mapping,
+    const at::Tensor& context_end,
+    const at::Tensor& offsets,
+    at::Tensor& out_context,
+    int64_t num_reqs,
+    int64_t num_reqs_padded,
+    int64_t eos_token_id,
+    bool end_by_req) {
+    if (num_reqs_padded <= 0) return;
+    at::Tensor allC = all_token_ids.is_contiguous() ? all_token_ids : all_token_ids.contiguous();
+    at::Tensor idxC = idx_mapping.is_contiguous() ? idx_mapping : idx_mapping.contiguous();
+    at::Tensor endC = context_end.is_contiguous() ? context_end : context_end.contiguous();
+    at::Tensor offC = offsets.is_contiguous() ? offsets : offsets.contiguous();
+    TORCH_CHECK(out_context.is_contiguous(), "out_context must be contiguous");
+    uint32_t K = static_cast<uint32_t>(offC.numel());
+    uint32_t maxLen = static_cast<uint32_t>(allC.size(1));
+    uint32_t offI64 = (offC.scalar_type() == at::kLong) ? 1U : 0U;
+    uint32_t bd = static_cast<uint32_t>(std::min<int64_t>(num_reqs_padded, 48));
+    rsi_launch_async(
+        "launch_rsi_ngram_context_gather", launch_rsi_ngram_context_gather,
+        bd,
+        allC.data_ptr(), idxC.data_ptr(), endC.data_ptr(), offC.data_ptr(), out_context.data_ptr(),
+        static_cast<uint32_t>(num_reqs), static_cast<uint32_t>(num_reqs_padded),
+        K, maxLen, static_cast<int32_t>(eos_token_id),
+        end_by_req ? 1U : 0U, offI64);
+}
+
+void mask_zero_eq_torch(
+    at::Tensor& offsets,
+    const at::Tensor& state_indices,
+    int64_t null_val) {
+    int64_t N = offsets.numel();
+    if (N <= 0) return;
+    TORCH_CHECK(offsets.is_contiguous(), "offsets must be contiguous");
+    at::Tensor stC = state_indices.is_contiguous() ? state_indices : state_indices.contiguous();
+    uint32_t offI64 = (offsets.scalar_type() == at::kLong) ? 1U : 0U;
+    uint32_t stI64 = (stC.scalar_type() == at::kLong) ? 1U : 0U;
+    uint32_t bd = static_cast<uint32_t>(std::min<int64_t>((N + 255) / 256, 48));
+    rsi_launch_async(
+        "launch_rsi_mask_zero_eq", launch_rsi_mask_zero_eq,
+        bd,
+        offsets.data_ptr(), stC.data_ptr(), null_val,
+        static_cast<uint32_t>(N), offI64, stI64);
+}
+
+at::Tensor searchsorted_right_clamp_torch(
+    const at::Tensor& bounds,
+    const at::Tensor& token_ids) {
+    at::Tensor bC = bounds.is_contiguous() ? bounds : bounds.contiguous();
+    at::Tensor tC = token_ids.is_contiguous() ? token_ids : token_ids.contiguous();
+    at::Tensor out = at::empty(tC.sizes(), tC.options().dtype(at::kLong));
+    int64_t T = tC.numel();
+    int64_t numSeqs = bC.numel();
+    if (T <= 0 || numSeqs <= 0) return out;
+    uint32_t bI64 = (bC.scalar_type() == at::kLong) ? 1U : 0U;
+    uint32_t tI64 = (tC.scalar_type() == at::kLong) ? 1U : 0U;
+    uint32_t bd = static_cast<uint32_t>(std::min<int64_t>((T + 255) / 256, 48));
+    rsi_launch_async(
+        "launch_rsi_searchsorted_right_clamp", launch_rsi_searchsorted_right_clamp,
+        bd,
+        bC.data_ptr(), tC.data_ptr(), out.data_ptr(),
+        static_cast<uint32_t>(numSeqs), static_cast<uint32_t>(T), bI64, tI64);
+    return out;
+}
+
+void token_req_mapping_out_torch(
+    const at::Tensor& query_start_loc,
+    at::Tensor& out,
+    int64_t num_mapped,
+    int64_t num_tokens) {
+    if (num_tokens <= 0) return;
+    at::Tensor qC = query_start_loc.is_contiguous() ? query_start_loc : query_start_loc.contiguous();
+    TORCH_CHECK(out.is_contiguous() && out.scalar_type() == at::kInt, "out must be contiguous int32");
+    int64_t numReqs = qC.size(0) - 1;
+    uint32_t bd = static_cast<uint32_t>(std::min<int64_t>((num_tokens + 255) / 256, 48));
+    rsi_launch_async(
+        "launch_rsi_token_req_mapping", launch_rsi_token_req_mapping,
+        bd,
+        qC.data_ptr(), out.data_ptr(),
+        static_cast<uint32_t>(numReqs), static_cast<uint32_t>(num_mapped), static_cast<uint32_t>(num_tokens));
+}
+
+std::tuple<at::Tensor, at::Tensor> gather_draft_sampled_torch(
+    const at::Tensor& input_ids,
+    const at::Tensor& positions,
+    const at::Tensor& logits_indices,
+    const at::Tensor& expanded_idx_mapping,
+    const at::Tensor& expanded_local_pos,
+    const at::Tensor& prefill_len) {
+    int64_t numLogits = logits_indices.size(0);
+    at::Tensor draftOut = at::empty({numLogits}, input_ids.options());
+    at::Tensor posOut = at::empty({numLogits}, positions.options());
+    if (numLogits <= 0) return std::make_tuple(draftOut, posOut);
+    at::Tensor inC = input_ids.is_contiguous() ? input_ids : input_ids.contiguous();
+    at::Tensor posC = positions.is_contiguous() ? positions : positions.contiguous();
+    at::Tensor idxC = logits_indices.is_contiguous() ? logits_indices : logits_indices.contiguous();
+    at::Tensor mapC = expanded_idx_mapping.is_contiguous() ? expanded_idx_mapping : expanded_idx_mapping.contiguous();
+    at::Tensor lpC = expanded_local_pos.is_contiguous() ? expanded_local_pos : expanded_local_pos.contiguous();
+    at::Tensor plC = prefill_len.is_contiguous() ? prefill_len : prefill_len.contiguous();
+    uint32_t posI64 = (posC.scalar_type() == at::kLong) ? 1U : 0U;
+    uint32_t idxI64 = (idxC.scalar_type() == at::kLong) ? 1U : 0U;
+    uint32_t bd = static_cast<uint32_t>(std::min<int64_t>((numLogits + 63) / 64, 48));
+    rsi_launch_async(
+        "launch_rsi_gather_draft_sampled", launch_rsi_gather_draft_sampled,
+        bd,
+        inC.data_ptr(), posC.data_ptr(), idxC.data_ptr(), mapC.data_ptr(), lpC.data_ptr(), plC.data_ptr(),
+        draftOut.data_ptr(), posOut.data_ptr(),
+        static_cast<uint32_t>(numLogits), posI64, idxI64);
+    return std::make_tuple(draftOut, posOut);
+}
+
+void prepare_rope_positions_torch(
+    at::Tensor& positions,
+    const at::Tensor& prefill_positions,
+    const at::Tensor& prefill_delta,
+    const at::Tensor& idx_mapping,
+    const at::Tensor& query_start_loc,
+    const at::Tensor& prefill_lens,
+    const at::Tensor& input_positions,
+    int64_t num_dims,
+    int64_t max_len) {
+    int64_t numReqs = idx_mapping.size(0);
+    if (numReqs <= 0) return;
+    at::Tensor ppC = prefill_positions.is_contiguous() ? prefill_positions : prefill_positions.contiguous();
+    at::Tensor dC = prefill_delta.is_contiguous() ? prefill_delta : prefill_delta.contiguous();
+    at::Tensor mC = idx_mapping.is_contiguous() ? idx_mapping : idx_mapping.contiguous();
+    at::Tensor qC = query_start_loc.is_contiguous() ? query_start_loc : query_start_loc.contiguous();
+    at::Tensor plC = prefill_lens.is_contiguous() ? prefill_lens : prefill_lens.contiguous();
+    at::Tensor ipC = input_positions.is_contiguous() ? input_positions : input_positions.contiguous();
+    uint32_t posStride = static_cast<uint32_t>(positions.stride(0));
+    uint32_t inI64 = (ipC.scalar_type() == at::kLong) ? 1U : 0U;
+    uint32_t outI64 = (positions.scalar_type() == at::kLong) ? 1U : 0U;
+    uint32_t bd = static_cast<uint32_t>(std::min<int64_t>(numReqs, 48));
+    rsi_launch_async(
+        "launch_rsi_prepare_rope_positions", launch_rsi_prepare_rope_positions,
+        bd,
+        positions.data_ptr(), ppC.data_ptr(), dC.data_ptr(), mC.data_ptr(), qC.data_ptr(), plC.data_ptr(), ipC.data_ptr(),
+        static_cast<uint32_t>(numReqs), static_cast<uint32_t>(num_dims), posStride,
+        static_cast<uint32_t>(max_len), inI64, outI64);
+}
+
+void greedy_finalize_torch(
+    at::Tensor& sampled,
+    at::Tensor& num_sampled,
+    const at::Tensor& local_argmax,
+    const at::Tensor& local_max,
+    const at::Tensor& rejected_step,
+    const at::Tensor& cu_num_logits,
+    int64_t num_blocks) {
+    int64_t numReqs = cu_num_logits.size(0) - 1;
+    if (numReqs <= 0 || num_blocks <= 0) return;
+    at::Tensor laC = local_argmax.is_contiguous() ? local_argmax : local_argmax.contiguous();
+    at::Tensor lmC = local_max.is_contiguous() ? local_max : local_max.contiguous();
+    at::Tensor rjC = rejected_step.is_contiguous() ? rejected_step : rejected_step.contiguous();
+    at::Tensor cuC = cu_num_logits.is_contiguous() ? cu_num_logits : cu_num_logits.contiguous();
+    uint32_t bd = static_cast<uint32_t>(std::min<int64_t>(numReqs, 48));
+    rsi_launch_async(
+        "launch_rsi_greedy_finalize", launch_rsi_greedy_finalize,
+        bd,
+        sampled.data_ptr(), num_sampled.data_ptr(), laC.data_ptr(), lmC.data_ptr(), rjC.data_ptr(), cuC.data_ptr(),
+        static_cast<uint32_t>(numReqs), static_cast<uint32_t>(num_blocks),
+        static_cast<uint32_t>(sampled.stride(0)),
+        static_cast<uint32_t>(laC.stride(0)),
+        static_cast<uint32_t>(lmC.stride(0)));
+}
+
+
+void greedy_argmax_out_torch(
+    const at::Tensor& logits,
+    at::Tensor& pv,
+    at::Tensor& pi,
+    at::Tensor& out) {
+    TORCH_CHECK(logits.dim() == 2 && logits.is_contiguous(), "logits must be contiguous 2D");
+    const int64_t rows = logits.size(0);
+    const int64_t vocab = logits.size(1);
+    if (rows <= 0 || vocab <= 0) return;
+    const uint32_t isFp32 = (logits.scalar_type() == at::kFloat) ? 1U : 0U;
+    TORCH_CHECK(isFp32 == 1U || logits.scalar_type() == at::kBFloat16, "logits must be bf16 or fp32");
+    uint32_t splitsPerRow = 1U;
+    if (rows <= 8 && vocab >= 8192) {
+        splitsPerRow = std::min<uint32_t>(48U / static_cast<uint32_t>(rows), 48U);
+        if (pv.numel() < rows * splitsPerRow || pi.numel() < rows * splitsPerRow) {
+            splitsPerRow = 1U;
+        }
+    }
+    const uint32_t bdPartial = std::min<uint32_t>(static_cast<uint32_t>(rows) * splitsPerRow, 48U);
+    rsi_launch_async(
+        "launch_rsi_greedy_argmax_partial", launch_rsi_greedy_argmax_partial,
+        bdPartial,
+        logits.data_ptr(), pv.data_ptr(), pi.data_ptr(), out.data_ptr(),
+        static_cast<uint32_t>(rows), static_cast<uint32_t>(vocab), splitsPerRow, isFp32);
+    if (splitsPerRow > 1U) {
+        const uint32_t bdFinish = std::min<uint32_t>(static_cast<uint32_t>(rows), 48U);
+        rsi_launch_async(
+            "launch_rsi_greedy_argmax_finish", launch_rsi_greedy_argmax_finish,
+            bdFinish,
+            pv.data_ptr(), pi.data_ptr(), out.data_ptr(),
+            static_cast<uint32_t>(rows), splitsPerRow);
+    }
+}
+
+void compute_slot_mappings_out_torch(
+    const at::Tensor& idx_mapping,
+    const at::Tensor& query_start_loc,
+    const at::Tensor& pos,
+    const at::Tensor& bt_ptrs,
+    const at::Tensor& bt_strides,
+    const at::Tensor& block_sizes,
+    at::Tensor& slot_mappings,
+    const at::Tensor& enabled,
+    int64_t max_num_tokens,
+    int64_t pad_id,
+    bool has_enabled) {
+    const int64_t numGroups = bt_ptrs.size(0);
+    const int64_t numReqs = idx_mapping.size(0);
+    if (numGroups <= 0) return;
+    at::Tensor idxC = idx_mapping.is_contiguous() ? idx_mapping : idx_mapping.contiguous();
+    at::Tensor qslC = query_start_loc.is_contiguous() ? query_start_loc : query_start_loc.contiguous();
+    at::Tensor posC = pos.is_contiguous() ? pos : pos.contiguous();
+    at::Tensor ptrC = bt_ptrs.is_contiguous() ? bt_ptrs : bt_ptrs.contiguous();
+    at::Tensor strC = bt_strides.is_contiguous() ? bt_strides : bt_strides.contiguous();
+    at::Tensor bsC = block_sizes.is_contiguous() ? block_sizes : block_sizes.contiguous();
+    at::Tensor enC = enabled.is_contiguous() ? enabled : enabled.contiguous();
+    const uint32_t posIsI64 = (posC.scalar_type() == at::kLong) ? 1U : 0U;
+    const uint32_t slotIsI64 = (slot_mappings.scalar_type() == at::kLong) ? 1U : 0U;
+    const uint32_t slotStride = static_cast<uint32_t>(slot_mappings.stride(0));
+    const uint32_t bd = static_cast<uint32_t>(std::min<int64_t>(numGroups * (numReqs + 1), 48));
+    rsi_launch_async(
+        "launch_rsi_compute_slot_mappings", launch_rsi_compute_slot_mappings,
+        bd,
+        idxC.data_ptr(), qslC.data_ptr(), posC.data_ptr(),
+        ptrC.data_ptr(), strC.data_ptr(), bsC.data_ptr(),
+        slot_mappings.data_ptr(), enC.data_ptr(),
+        static_cast<uint32_t>(max_num_tokens), static_cast<uint32_t>(numGroups),
+        static_cast<uint32_t>(numReqs), slotStride, pad_id, posIsI64, slotIsI64, has_enabled ? 1U : 0U);
+}
+
+void prepare_qsa_lengths_out_torch(
+    const at::Tensor& lengths,
+    const at::Tensor& query_start_loc,
+    at::Tensor& compressed_lengths,
+    at::Tensor& residual_lengths,
+    at::Tensor& cu_seqlens_q,
+    int64_t requests,
+    int64_t rows,
+    int64_t compress_ratio) {
+    if (requests < 0) return;
+    at::Tensor lenC = lengths.is_contiguous() ? lengths : lengths.contiguous();
+    at::Tensor qslC = query_start_loc.is_contiguous() ? query_start_loc : query_start_loc.contiguous();
+    const uint32_t lenIsI64 = (lenC.scalar_type() == at::kLong) ? 1U : 0U;
+    const uint32_t qslIsI64 = (qslC.scalar_type() == at::kLong) ? 1U : 0U;
+    rsi_launch_async(
+        "launch_rsi_prepare_qsa_lengths", launch_rsi_prepare_qsa_lengths,
+        1U,
+        lenC.data_ptr(), qslC.data_ptr(),
+        compressed_lengths.data_ptr(), residual_lengths.data_ptr(), cu_seqlens_q.data_ptr(),
+        static_cast<uint32_t>(requests), static_cast<uint32_t>(rows),
+        static_cast<uint32_t>(compress_ratio), lenIsI64, qslIsI64);
+}
+
+void update_draft_inputs_out_torch(
+    at::Tensor& output_draft_tokens,
+    at::Tensor& next_input_hidden_states,
+    at::Tensor& input_ids,
+    at::Tensor& positions,
+    at::Tensor& sample_src_positions,
+    at::Tensor& seq_lens,
+    const at::Tensor& draft_tokens,
+    const at::Tensor& current_draft_step,
+    const at::Tensor& hidden_states,
+    const at::Tensor& max_model_len,
+    int64_t num_reqs,
+    int64_t num_speculative_steps,
+    bool advance_draft_positions) {
+    if (num_reqs <= 0) return;
+    at::Tensor dtC = draft_tokens.is_contiguous() ? draft_tokens : draft_tokens.contiguous();
+    at::Tensor csC = current_draft_step.is_contiguous() ? current_draft_step : current_draft_step.contiguous();
+    at::Tensor mlC = max_model_len.is_contiguous() ? max_model_len : max_model_len.contiguous();
+    const uint32_t draftIsI64 = (dtC.scalar_type() == at::kLong) ? 1U : 0U;
+    const uint32_t outDraftIsI64 = (output_draft_tokens.scalar_type() == at::kLong) ? 1U : 0U;
+    const uint32_t bd = static_cast<uint32_t>(std::min<int64_t>(num_reqs, 48));
+    rsi_launch_async(
+        "launch_rsi_update_draft_inputs", launch_rsi_update_draft_inputs,
+        bd,
+        output_draft_tokens.data_ptr(), next_input_hidden_states.data_ptr(),
+        input_ids.data_ptr(), positions.data_ptr(), sample_src_positions.data_ptr(), seq_lens.data_ptr(),
+        dtC.data_ptr(), csC.data_ptr(), hidden_states.data_ptr(), mlC.data_ptr(),
+        static_cast<uint32_t>(num_reqs),
+        static_cast<uint32_t>(output_draft_tokens.stride(0)),
+        static_cast<uint32_t>(next_input_hidden_states.stride(0)),
+        static_cast<uint32_t>(hidden_states.stride(0)),
+        static_cast<uint32_t>(hidden_states.size(1)),
+        static_cast<uint32_t>(num_speculative_steps),
+        advance_draft_positions ? 1U : 0U,
+        draftIsI64, outDraftIsI64);
+}
+
+void p2p_hccs_allreduce_hc_combine_norm_small_out_torch(
+    const at::Tensor& blk_local,
+    const at::Tensor& residual,
+    const at::Tensor& injection,
+    const at::Tensor& gamma_plus_1,
+    at::Tensor& comb_out,
+    at::Tensor& norm_out,
+    double eps,
+    int64_t hc_count,
+    int64_t block_dim) {
+    auto& st = get_p2p_state();
+    TORCH_CHECK(st.peersReady && st.worldSize == 4U, "p2p_hccs worldSize=4 not initialized");
+    at::Tensor blkC = blk_local.is_contiguous() ? blk_local : blk_local.contiguous();
+    at::Tensor resC = residual.is_contiguous() ? residual : residual.contiguous();
+    at::Tensor injC = injection.is_contiguous() ? injection : injection.contiguous();
+    at::Tensor gamC = gamma_plus_1.is_contiguous() ? gamma_plus_1 : gamma_plus_1.contiguous();
+    const int64_t rows = blkC.size(0);
+    const int64_t groupDim = blkC.size(1);
+    TORCH_CHECK(rows > 0 && rows * hc_count <= 1024 && groupDim <= 4096 && (groupDim % 16) == 0,
+                "invalid shape for p2p_hccs_allreduce_hc_combine_norm_small");
+    TORCH_CHECK(static_cast<uint64_t>(rows * groupDim * 2) <= st.slotBytes, "exceeds P2P slotBytes");
+    const uint32_t weightShared = (gamC.numel() == groupDim) ? 1U : 0U;
+    const uint32_t injIsFp32 = (injC.scalar_type() == at::kFloat) ? 1U : 0U;
+    uint32_t bd = (block_dim > 0)
+        ? static_cast<uint32_t>(std::min<int64_t>(block_dim, 48))
+        : static_cast<uint32_t>(rows == 1 ? std::min<int64_t>(hc_count, 48) : std::min<int64_t>(rows, 48));
+    rsi_launch_async(
+        "launch_rsi_p2p_hccs_allreduce_hc_combine_norm_small",
+        launch_rsi_p2p_hccs_allreduce_hc_combine_norm_small,
+        bd,
+        blkC.data_ptr(), resC.data_ptr(), injC.data_ptr(), gamC.data_ptr(),
+        comb_out.data_ptr(), norm_out.data_ptr(),
+        st.peerBase[0], st.peerBase[1], st.peerBase[2], st.peerBase[3],
+        st.peerFlag[0], st.peerFlag[1], st.peerFlag[2], st.peerFlag[3],
+        st.slotBytes, static_cast<uint32_t>(rows), static_cast<uint32_t>(hc_count),
+        static_cast<uint32_t>(groupDim), static_cast<float>(eps),
+        weightShared, injIsFp32, st.myRank, st.worldSize);
+}
+
+
+void decode_pre_step_fused_out_torch(
+    const at::Tensor& idx_mapping,
+    const at::Tensor& query_start_loc,
+    const at::Tensor& num_computed_tokens,
+    const at::Tensor& last_sampled_tokens,
+    const at::Tensor& prefill_len,
+    const at::Tensor& req_draft_tokens,
+    const at::Tensor& cu_num_logits,
+    at::Tensor& out_input_ids,
+    at::Tensor& out_positions,
+    at::Tensor& out_seq_lens,
+    at::Tensor& out_logits_indices,
+    at::Tensor& out_exp_idx_mapping,
+    at::Tensor& out_exp_local_pos,
+    at::Tensor& out_is_padding,
+    int64_t num_tokens,
+    int64_t num_tokens_padded,
+    int64_t total_num_logits,
+    int64_t num_new_sampled,
+    bool has_drafts) {
+    const int64_t numReqs = idx_mapping.size(0);
+    if (numReqs <= 0) return;
+    TORCH_CHECK(idx_mapping.scalar_type() == at::kLong && query_start_loc.scalar_type() == at::kInt,
+                "decode_pre_step_fused_out: idx_mapping must be int64 and query_start_loc must be int32");
+    TORCH_CHECK(out_exp_idx_mapping.scalar_type() == at::kLong && out_exp_local_pos.scalar_type() == at::kInt,
+                "decode_pre_step_fused_out: out_exp_idx_mapping must be int64 and out_exp_local_pos must be int32");
+    TORCH_CHECK(num_computed_tokens.scalar_type() == at::kInt && prefill_len.scalar_type() == at::kInt,
+                "decode_pre_step_fused_out: num_computed_tokens/prefill_len must be int32");
+    TORCH_CHECK(last_sampled_tokens.scalar_type() == at::kLong && req_draft_tokens.scalar_type() == at::kLong,
+                "decode_pre_step_fused_out: last_sampled_tokens/req_draft_tokens must be int64");
+    TORCH_CHECK(out_input_ids.scalar_type() == at::kInt && out_positions.scalar_type() == at::kLong,
+                "decode_pre_step_fused_out: out_input_ids must be int32 and out_positions must be int64");
+    TORCH_CHECK(out_seq_lens.scalar_type() == at::kInt && out_logits_indices.scalar_type() == at::kLong,
+                "decode_pre_step_fused_out: out_seq_lens must be int32 and out_logits_indices must be int64");
+    TORCH_CHECK(out_is_padding.scalar_type() == at::kBool,
+                "decode_pre_step_fused_out: out_is_padding must be bool");
+    at::Tensor idxC = idx_mapping.is_contiguous() ? idx_mapping : idx_mapping.contiguous();
+    at::Tensor qslC = query_start_loc.is_contiguous() ? query_start_loc : query_start_loc.contiguous();
+    at::Tensor ncC = num_computed_tokens.is_contiguous() ? num_computed_tokens : num_computed_tokens.contiguous();
+    at::Tensor lsC = last_sampled_tokens.is_contiguous() ? last_sampled_tokens : last_sampled_tokens.contiguous();
+    at::Tensor plC = prefill_len.is_contiguous() ? prefill_len : prefill_len.contiguous();
+    at::Tensor cuC = cu_num_logits.is_contiguous() ? cu_num_logits : cu_num_logits.contiguous();
+    const uint32_t draftStride = (req_draft_tokens.dim() >= 2 && req_draft_tokens.size(1) > 0)
+        ? static_cast<uint32_t>(req_draft_tokens.stride(0)) : 0U;
+    const uint32_t maxSeqLens = static_cast<uint32_t>(out_seq_lens.size(0));
+    rsi_launch_async(
+        "launch_rsi_decode_pre_step_fused", launch_rsi_decode_pre_step_fused,
+        1U,
+        idxC.data_ptr(), qslC.data_ptr(), ncC.data_ptr(), lsC.data_ptr(), plC.data_ptr(),
+        req_draft_tokens.data_ptr(), cuC.data_ptr(),
+        out_input_ids.data_ptr(), out_positions.data_ptr(), out_seq_lens.data_ptr(),
+        out_logits_indices.data_ptr(), out_exp_idx_mapping.data_ptr(),
+        out_exp_local_pos.data_ptr(), out_is_padding.data_ptr(),
+        static_cast<uint32_t>(numReqs), maxSeqLens,
+        static_cast<uint32_t>(num_tokens), static_cast<uint32_t>(num_tokens_padded),
+        static_cast<uint32_t>(total_num_logits), draftStride,
+        static_cast<uint32_t>(num_new_sampled), has_drafts ? 1U : 0U);
+}
+
+void compute_draft_stats_out_torch(
+    const at::Tensor& req_draft_tokens,
+    const at::Tensor& idx_mapping,
+    const at::Tensor& cu_num_logits,
+    at::Tensor& out_drafted,
+    at::Tensor& out_verified,
+    int64_t num_bonus) {
+    const int64_t numReqs = idx_mapping.size(0);
+    if (numReqs <= 0) return;
+    TORCH_CHECK(idx_mapping.scalar_type() == at::kLong && req_draft_tokens.scalar_type() == at::kLong && out_drafted.scalar_type() == at::kLong && out_verified.scalar_type() == at::kLong,
+                "compute_draft_stats_out: idx_mapping/req_draft_tokens/outputs must be int64");
+    at::Tensor idxC = idx_mapping.is_contiguous() ? idx_mapping : idx_mapping.contiguous();
+    at::Tensor cuC = cu_num_logits.is_contiguous() ? cu_num_logits : cu_num_logits.contiguous();
+    const uint32_t numSteps = static_cast<uint32_t>(req_draft_tokens.size(1));
+    const uint32_t draftStride = static_cast<uint32_t>(req_draft_tokens.stride(0));
+    rsi_launch_async(
+        "launch_rsi_compute_draft_stats", launch_rsi_compute_draft_stats,
+        1U,
+        req_draft_tokens.data_ptr(), idxC.data_ptr(), cuC.data_ptr(),
+        out_drafted.data_ptr(), out_verified.data_ptr(),
+        static_cast<uint32_t>(numReqs), numSteps, draftStride, static_cast<int32_t>(num_bonus));
+}
+
+void scatter_draft_tokens_out_torch(
+    at::Tensor& req_draft_tokens,
+    const at::Tensor& idx_mapping,
+    at::Tensor& draft_tokens,
+    int64_t num_spec) {
+    const int64_t numReqs = idx_mapping.size(0);
+    if (numReqs <= 0) return;
+    TORCH_CHECK(idx_mapping.scalar_type() == at::kLong && req_draft_tokens.scalar_type() == at::kLong && draft_tokens.scalar_type() == at::kLong,
+                "scatter_draft_tokens_out: idx_mapping/req_draft_tokens/draft_tokens must be int64");
+    at::Tensor idxC = idx_mapping.is_contiguous() ? idx_mapping : idx_mapping.contiguous();
+    const uint32_t totalSteps = static_cast<uint32_t>(draft_tokens.size(1));
+    const uint32_t reqStride = static_cast<uint32_t>(req_draft_tokens.stride(0));
+    const uint32_t srcStride = static_cast<uint32_t>(draft_tokens.stride(0));
+    rsi_launch_async(
+        "launch_rsi_scatter_draft_tokens", launch_rsi_scatter_draft_tokens,
+        1U,
+        req_draft_tokens.data_ptr(), idxC.data_ptr(), draft_tokens.data_ptr(),
+        static_cast<uint32_t>(numReqs), totalSteps, static_cast<uint32_t>(num_spec), reqStride, srcStride);
 }
 
 }  // namespace rsi_ascendc

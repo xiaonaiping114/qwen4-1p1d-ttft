@@ -587,6 +587,45 @@ void gdn_o_bnsd_p3_gated_rmsnorm_quant_dyn_out_meta(
 
 }  // namespace
 
+static void p2p_hccs_allreduce_small_bf16_out_meta(const at::Tensor&, at::Tensor&, int64_t) {}
+static std::tuple<at::Tensor, at::Tensor, at::Tensor> decode_textgr_fused_bf16_meta(
+    const at::Tensor& residual,
+    const at::Tensor&,
+    const at::Tensor&,
+    const at::Tensor&,
+    const at::Tensor&,
+    const at::Tensor&,
+    const at::Tensor&,
+    double,
+    bool has_combine,
+    bool has_inject) {
+    int64_t rows = residual.size(0);
+    at::Tensor comb = has_combine ? at::empty_like(residual) : residual;
+    at::Tensor mixed = at::empty({rows, 2048}, residual.options());
+    at::Tensor inj = has_inject ? at::empty({rows, 4}, residual.options()) : at::empty({1, 4}, residual.options());
+    return {comb, mixed, inj};
+}
+static at::Tensor p2p_hccs_allreduce_small_bf16_meta(const at::Tensor& x, int64_t) { return at::empty_like(x); }
+
+
+static void ngram_context_gather_meta(const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, at::Tensor&, int64_t, int64_t, int64_t, bool) {}
+static void mask_zero_eq_meta(at::Tensor&, const at::Tensor&, int64_t) {}
+static at::Tensor searchsorted_right_clamp_meta(const at::Tensor&, const at::Tensor& t) { return at::empty(t.sizes(), t.options().dtype(at::kLong)); }
+static void token_req_mapping_out_meta(const at::Tensor&, at::Tensor&, int64_t, int64_t) {}
+static std::tuple<at::Tensor, at::Tensor> gather_draft_sampled_meta(const at::Tensor& i, const at::Tensor& p, const at::Tensor& li, const at::Tensor&, const at::Tensor&, const at::Tensor&) {
+    return std::make_tuple(at::empty({li.size(0)}, i.options()), at::empty({li.size(0)}, p.options()));
+}
+static void prepare_rope_positions_meta(at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, int64_t, int64_t) {}
+static void decode_pre_step_fused_out_meta(const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, int64_t, int64_t, int64_t, int64_t, bool) {}
+static void compute_draft_stats_out_meta(const at::Tensor&, const at::Tensor&, const at::Tensor&, at::Tensor&, at::Tensor&, int64_t) {}
+static void scatter_draft_tokens_out_meta(at::Tensor&, const at::Tensor&, at::Tensor&, int64_t) {}
+static void greedy_argmax_out_meta(const at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&) {}
+static void compute_slot_mappings_out_meta(const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, at::Tensor&, const at::Tensor&, int64_t, int64_t, bool) {}
+static void prepare_qsa_lengths_out_meta(const at::Tensor&, const at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, int64_t, int64_t, int64_t) {}
+static void update_draft_inputs_out_meta(at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, int64_t, int64_t, bool) {}
+static void p2p_hccs_allreduce_hc_combine_norm_small_out_meta(const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, at::Tensor&, at::Tensor&, double, int64_t, int64_t) {}
+static void greedy_finalize_meta(at::Tensor&, at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, int64_t) {}
+
 TORCH_LIBRARY(rsi_ascendc, m) {
     m.def("qsa_pack(Tensor block_indices, Tensor query_positions, Tensor sequence_lengths, "
           "Tensor token_to_req, int block_topk, int compress_ratio, int output_width) -> Tensor");
@@ -662,6 +701,24 @@ TORCH_LIBRARY(rsi_ascendc, m) {
     m.def("p2p_hccs_get_zc_moe_views(Tensor ref, SymInt full_rows, int topk) -> (Tensor, Tensor, Tensor, Tensor)");
     m.def("update_gdn_dyn_meta_4g(Tensor c0, Tensor c1, Tensor c2, Tensor c3, Tensor p0, Tensor p1, Tensor p2, Tensor p3, Tensor slot_grp_map, Tensor(a!) dyn_meta_tbl, int act_t, int n_slots) -> ()");
     m.def("se_swiglu_gate_split(Tensor mg, int inter_dim, int router_dim, int gate_col) -> (Tensor, Tensor)");
+    m.def("p2p_hccs_allreduce_small_bf16(Tensor x_bf16, int block_dim=0) -> Tensor");
+    m.def("p2p_hccs_allreduce_small_bf16_out(Tensor x_bf16, Tensor(a!) out_bf16, int block_dim=0) -> ()");
+    m.def("ngram_context_gather(Tensor all_token_ids, Tensor idx_mapping, Tensor context_end, Tensor offsets, Tensor(a!) out_context, int num_reqs, int num_reqs_padded, int eos_token_id, bool end_by_req) -> ()");
+    m.def("mask_zero_eq(Tensor(a!) offsets, Tensor state_indices, int null_val) -> ()");
+    m.def("searchsorted_right_clamp(Tensor bounds, Tensor token_ids) -> Tensor");
+    m.def("token_req_mapping_out(Tensor query_start_loc, Tensor(a!) out, int num_mapped, int num_tokens) -> ()");
+    m.def("gather_draft_sampled(Tensor input_ids, Tensor positions, Tensor logits_indices, Tensor expanded_idx_mapping, Tensor expanded_local_pos, Tensor prefill_len) -> (Tensor, Tensor)");
+    m.def("prepare_rope_positions(Tensor(a!) positions, Tensor prefill_positions, Tensor prefill_delta, Tensor idx_mapping, Tensor query_start_loc, Tensor prefill_lens, Tensor input_positions, int num_dims, int max_len) -> ()");
+    m.def("decode_pre_step_fused_out(Tensor idx_mapping, Tensor query_start_loc, Tensor num_computed_tokens, Tensor last_sampled_tokens, Tensor prefill_len, Tensor req_draft_tokens, Tensor cu_num_logits, Tensor(a!) out_input_ids, Tensor(b!) out_positions, Tensor(c!) out_seq_lens, Tensor(d!) out_logits_indices, Tensor(e!) out_exp_idx_mapping, Tensor(f!) out_exp_local_pos, Tensor(g!) out_is_padding, int num_tokens, int num_tokens_padded, int total_num_logits, int num_new_sampled, bool has_drafts) -> ()");
+    m.def("compute_draft_stats_out(Tensor req_draft_tokens, Tensor idx_mapping, Tensor cu_num_logits, Tensor(a!) out_drafted, Tensor(b!) out_verified, int num_bonus) -> ()");
+    m.def("scatter_draft_tokens_out(Tensor(a!) req_draft_tokens, Tensor idx_mapping, Tensor(b!) draft_tokens, int num_spec) -> ()");
+    m.def("greedy_argmax_out(Tensor logits, Tensor(a!) pv, Tensor(b!) pi, Tensor(c!) out) -> ()");
+    m.def("compute_slot_mappings_out(Tensor idx_mapping, Tensor query_start_loc, Tensor pos, Tensor bt_ptrs, Tensor bt_strides, Tensor block_sizes, Tensor(a!) slot_mappings, Tensor enabled, int max_num_tokens, int pad_id, bool has_enabled) -> ()");
+    m.def("prepare_qsa_lengths_out(Tensor lengths, Tensor query_start_loc, Tensor(a!) compressed_lengths, Tensor(b!) residual_lengths, Tensor(c!) cu_seqlens_q, int requests, int rows, int compress_ratio) -> ()");
+    m.def("update_draft_inputs_out(Tensor(a!) output_draft_tokens, Tensor(b!) next_input_hidden_states, Tensor(c!) input_ids, Tensor(d!) positions, Tensor(e!) sample_src_positions, Tensor(f!) seq_lens, Tensor draft_tokens, Tensor current_draft_step, Tensor hidden_states, Tensor max_model_len, int num_reqs, int num_speculative_steps, bool advance_draft_positions) -> ()");
+    m.def("p2p_hccs_allreduce_hc_combine_norm_small_out(Tensor blk_local, Tensor residual, Tensor injection, Tensor gamma_plus_1, Tensor(a!) comb_out, Tensor(b!) norm_out, float eps, int hc_count, int block_dim) -> ()");
+    m.def("greedy_finalize(Tensor(a!) sampled, Tensor(b!) num_sampled, Tensor local_argmax, Tensor local_max, Tensor rejected_step, Tensor cu_num_logits, int num_blocks) -> ()");
+    m.def("decode_textgr_fused_bf16(Tensor residual, Tensor block_output, Tensor prev_injection, Tensor gamma_plus_1, Tensor w_down, Tensor w_up_packed, Tensor workspace, float eps, bool has_combine, bool has_inject) -> (Tensor, Tensor, Tensor)");
     m.def("gdn_o_bnsd_p3_gated_rmsnorm_quant_dyn_out(Tensor ob, Tensor corr1, Tensor corr2, Tensor packed_qkvzba, Tensor weight, Tensor dyn_meta, Tensor final_state, Tensor(c!) ssm_state, Tensor(a!) out_q, Tensor(b!) out_s, int t1, int t2, int z_col_off, float eps, int act_id) -> ()");
 }
 
@@ -731,6 +788,24 @@ TORCH_LIBRARY_IMPL(rsi_ascendc, PrivateUse1, m) {
     m.impl("p2p_hccs_get_zc_moe_views", TORCH_FN(rsi_ascendc::p2p_hccs_get_zc_moe_views_torch));
     m.impl("update_gdn_dyn_meta_4g", TORCH_FN(rsi_ascendc::update_gdn_dyn_meta_4g_torch));
     m.impl("se_swiglu_gate_split", TORCH_FN(rsi_ascendc::se_swiglu_gate_split_torch));
+    m.impl("p2p_hccs_allreduce_small_bf16", TORCH_FN(rsi_ascendc::p2p_hccs_allreduce_small_bf16_torch));
+    m.impl("p2p_hccs_allreduce_small_bf16_out", TORCH_FN(rsi_ascendc::p2p_hccs_allreduce_small_bf16_out_torch));
+    m.impl("ngram_context_gather", TORCH_FN(rsi_ascendc::ngram_context_gather_torch));
+    m.impl("mask_zero_eq", TORCH_FN(rsi_ascendc::mask_zero_eq_torch));
+    m.impl("searchsorted_right_clamp", TORCH_FN(rsi_ascendc::searchsorted_right_clamp_torch));
+    m.impl("token_req_mapping_out", TORCH_FN(rsi_ascendc::token_req_mapping_out_torch));
+    m.impl("gather_draft_sampled", TORCH_FN(rsi_ascendc::gather_draft_sampled_torch));
+    m.impl("prepare_rope_positions", TORCH_FN(rsi_ascendc::prepare_rope_positions_torch));
+    m.impl("decode_pre_step_fused_out", TORCH_FN(rsi_ascendc::decode_pre_step_fused_out_torch));
+    m.impl("compute_draft_stats_out", TORCH_FN(rsi_ascendc::compute_draft_stats_out_torch));
+    m.impl("scatter_draft_tokens_out", TORCH_FN(rsi_ascendc::scatter_draft_tokens_out_torch));
+    m.impl("greedy_argmax_out", TORCH_FN(rsi_ascendc::greedy_argmax_out_torch));
+    m.impl("compute_slot_mappings_out", TORCH_FN(rsi_ascendc::compute_slot_mappings_out_torch));
+    m.impl("prepare_qsa_lengths_out", TORCH_FN(rsi_ascendc::prepare_qsa_lengths_out_torch));
+    m.impl("update_draft_inputs_out", TORCH_FN(rsi_ascendc::update_draft_inputs_out_torch));
+    m.impl("p2p_hccs_allreduce_hc_combine_norm_small_out", TORCH_FN(rsi_ascendc::p2p_hccs_allreduce_hc_combine_norm_small_out_torch));
+    m.impl("greedy_finalize", TORCH_FN(rsi_ascendc::greedy_finalize_torch));
+    m.impl("decode_textgr_fused_bf16", TORCH_FN(rsi_ascendc::decode_textgr_fused_bf16_torch));
     m.impl("gdn_o_bnsd_p3_gated_rmsnorm_quant_dyn_out", TORCH_FN(rsi_ascendc::gdn_o_bnsd_p3_gated_rmsnorm_quant_dyn_out_torch));
 }
 
@@ -800,5 +875,23 @@ TORCH_LIBRARY_IMPL(rsi_ascendc, Meta, m) {
     m.impl("p2p_hccs_get_zc_moe_views", &p2p_hccs_get_zc_moe_views_meta);
     m.impl("update_gdn_dyn_meta_4g", &update_gdn_dyn_meta_4g_meta);
     m.impl("se_swiglu_gate_split", &se_swiglu_gate_split_meta);
+    m.impl("p2p_hccs_allreduce_small_bf16", &p2p_hccs_allreduce_small_bf16_meta);
+    m.impl("p2p_hccs_allreduce_small_bf16_out", &p2p_hccs_allreduce_small_bf16_out_meta);
+    m.impl("ngram_context_gather", &ngram_context_gather_meta);
+    m.impl("mask_zero_eq", &mask_zero_eq_meta);
+    m.impl("searchsorted_right_clamp", &searchsorted_right_clamp_meta);
+    m.impl("token_req_mapping_out", &token_req_mapping_out_meta);
+    m.impl("gather_draft_sampled", &gather_draft_sampled_meta);
+    m.impl("prepare_rope_positions", &prepare_rope_positions_meta);
+    m.impl("decode_pre_step_fused_out", &decode_pre_step_fused_out_meta);
+    m.impl("compute_draft_stats_out", &compute_draft_stats_out_meta);
+    m.impl("scatter_draft_tokens_out", &scatter_draft_tokens_out_meta);
+    m.impl("greedy_argmax_out", &greedy_argmax_out_meta);
+    m.impl("compute_slot_mappings_out", &compute_slot_mappings_out_meta);
+    m.impl("prepare_qsa_lengths_out", &prepare_qsa_lengths_out_meta);
+    m.impl("update_draft_inputs_out", &update_draft_inputs_out_meta);
+    m.impl("p2p_hccs_allreduce_hc_combine_norm_small_out", &p2p_hccs_allreduce_hc_combine_norm_small_out_meta);
+    m.impl("greedy_finalize", &greedy_finalize_meta);
+    m.impl("decode_textgr_fused_bf16", &decode_textgr_fused_bf16_meta);
     m.impl("gdn_o_bnsd_p3_gated_rmsnorm_quant_dyn_out", &gdn_o_bnsd_p3_gated_rmsnorm_quant_dyn_out_meta);
 }

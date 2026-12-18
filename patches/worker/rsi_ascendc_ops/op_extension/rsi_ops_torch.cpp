@@ -454,6 +454,26 @@ extern void launch_rsi_store_qsa_rows_i64(
 extern void launch_rsi_hc_gate_mix_int8(
     uint32_t blockDim, void* stream, void* normQIn, void* normScaleIn, void* gateIn, void* mixedOut, uint32_t rows);
 
+extern void launch_rsi_decode_textgr_fused(
+    uint32_t blockDim, void* stream,
+    void* residual, void* blockOut, void* prevInj, void* gammaPlus1Fp32,
+    void* wDown, void* wUpPacked, void* wsAddr,
+    void* combOut, void* mixedOut, void* injOut,
+    uint32_t rows, float eps, uint32_t hasCombine, uint32_t hasInject,
+    uint32_t weightShared, uint32_t prevInjIsFp32);
+
+extern void launch_rsi_hc_combine_norm_small(
+    uint32_t blockDim, void* stream,
+    void* residual, void* blockOut, void* injection, void* gammaPlus1Fp32,
+    void* combOut, void* normOut,
+    uint32_t rows, uint32_t hcCount, uint32_t groupDim, float eps,
+    uint32_t hasCombine, uint32_t weightShared, uint32_t injIsFp32, uint32_t usedCoreNum);
+
+extern void launch_rsi_hc_gate_mix_small(
+    uint32_t blockDim, void* stream,
+    void* xIn, void* gateIn, void* mixedOut,
+    uint32_t rows, uint32_t hcCount, uint32_t groupDim, uint32_t usedCoreNum);
+
 namespace rsi_ascendc {
 
 at::Tensor qsa_pack_torch(
@@ -960,17 +980,48 @@ std::tuple<at::Tensor, at::Tensor> hc_combine_norm_torch(
     at::Tensor blkC = has_combine
                           ? (block_output.is_contiguous() ? block_output : block_output.contiguous())
                           : resC;
+    at::Tensor combOut = has_combine ? at::empty_like(resC) : resC;
+    at::Tensor normOut = at::empty_like(resC);
+    if (rows == 0) return {combOut, normOut};
+
+    int64_t availCores = get_vector_core_num();
+    // Small-T Decode fast-path: native BF16/FP32 injection (ZERO Cast op!) + (row, hc)-parallel across 48 AIVs!
+    if (rows <= 12 && (rows * hc_count) <= 48 &&
+        (!has_combine || injection.scalar_type() == at::kBFloat16 || injection.scalar_type() == at::kFloat)) {
+        at::Tensor injC = has_combine
+                              ? (injection.is_contiguous() ? injection : injection.contiguous())
+                              : gammaC;
+        uint32_t injIsFp32 = (has_combine && injC.scalar_type() == at::kFloat) ? 1U : 0U;
+        int64_t totalTasks = rows * hc_count;
+        uint32_t usedSmall = static_cast<uint32_t>(totalTasks < availCores ? totalTasks : availCores);
+        if (usedSmall == 0) usedSmall = 1;
+        rsi_launch_async(
+            "launch_rsi_hc_combine_norm_small",
+            launch_rsi_hc_combine_norm_small,
+            usedSmall,
+            resC.data_ptr(),
+            blkC.data_ptr(),
+            injC.data_ptr(),
+            gammaC.data_ptr(),
+            combOut.data_ptr(),
+            normOut.data_ptr(),
+            static_cast<uint32_t>(rows),
+            static_cast<uint32_t>(hc_count),
+            static_cast<uint32_t>(groupDim),
+            static_cast<float>(eps),
+            has_combine ? 1U : 0U,
+            weightShared,
+            injIsFp32,
+            usedSmall);
+        return {combOut, normOut};
+    }
+
     at::Tensor injF = has_combine
                           ? ((injection.scalar_type() == at::kFloat && injection.is_contiguous())
                                  ? injection
                                  : injection.to(at::kFloat).contiguous())
                           : gammaC;
 
-    at::Tensor combOut = has_combine ? at::empty_like(resC) : resC;
-    at::Tensor normOut = at::empty_like(resC);
-    if (rows == 0) return {combOut, normOut};
-
-    int64_t availCores = get_vector_core_num();
     uint32_t usedCores = static_cast<uint32_t>(rows < availCores ? rows : availCores);
     if (usedCores == 0) usedCores = 1;
 
@@ -1073,6 +1124,23 @@ at::Tensor hc_gate_mix_torch(
     if (rows == 0) return out;
 
     int64_t availCores = get_vector_core_num();
+    if (false && rows <= 24 && (groupDim % 256) == 0) {
+        int64_t totalTasks = rows * (groupDim / 256);
+        uint32_t usedSmall = static_cast<uint32_t>(totalTasks < availCores ? totalTasks : availCores);
+        if (usedSmall == 0) usedSmall = 1;
+        rsi_launch_async(
+            "launch_rsi_hc_gate_mix_small",
+            launch_rsi_hc_gate_mix_small,
+            usedSmall,
+            xC.data_ptr(),
+            gC.data_ptr(),
+            out.data_ptr(),
+            static_cast<uint32_t>(rows),
+            static_cast<uint32_t>(hc_count),
+            static_cast<uint32_t>(groupDim),
+            usedSmall);
+        return out;
+    }
     uint32_t usedCores = static_cast<uint32_t>(rows < availCores ? rows : availCores);
     if (usedCores == 0) usedCores = 1;
 
@@ -1771,6 +1839,71 @@ void store_qsa_rows_bf16_torch(
         static_cast<uint64_t>(rows2d.stride(0)),
         slotsIsInt64,
         usedCores);
+}
+
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> decode_textgr_fused_bf16_torch(
+    const at::Tensor& residual,
+    const at::Tensor& block_output,
+    const at::Tensor& prev_injection,
+    const at::Tensor& gamma_plus_1,
+    const at::Tensor& w_down,
+    const at::Tensor& w_up_packed,
+    const at::Tensor& workspace,
+    double eps,
+    bool has_combine,
+    bool has_inject) {
+    TORCH_CHECK(residual.is_privateuseone() && residual.scalar_type() == at::kBFloat16 && residual.dim() == 2,
+                "decode_textgr_fused_bf16: residual must be 2D bf16 on NPU");
+    int64_t rows = residual.size(0);
+    TORCH_CHECK(rows >= 0 && rows <= 8 && residual.size(1) == 8192,
+                "decode_textgr_fused_bf16: requires 0 <= T <= 8 and total_dim == 8192");
+    TORCH_CHECK(workspace.is_privateuseone() && workspace.nbytes() >= 147456,
+                "decode_textgr_fused_bf16: workspace must be >= 144KB on NPU");
+
+    at::Tensor resC = residual.is_contiguous() ? residual : residual.contiguous();
+    at::Tensor blkC = has_combine
+                          ? (block_output.is_contiguous() ? block_output : block_output.contiguous())
+                          : resC;
+    at::Tensor injC = has_combine
+                          ? (prev_injection.is_contiguous() ? prev_injection : prev_injection.contiguous())
+                          : resC;
+    uint32_t prevInjIsFp32 = (has_combine && injC.scalar_type() == at::kFloat) ? 1U : 0U;
+    at::Tensor gammaC = (gamma_plus_1.scalar_type() == at::kFloat && gamma_plus_1.is_contiguous())
+                            ? gamma_plus_1
+                            : gamma_plus_1.to(at::kFloat).contiguous();
+    uint32_t weightShared = (gammaC.numel() == 2048) ? 1U : 0U;
+    at::Tensor wdC = w_down.is_contiguous() ? w_down : w_down.contiguous();
+    at::Tensor wuC = w_up_packed.is_contiguous() ? w_up_packed : w_up_packed.contiguous();
+
+    at::Tensor combOut = has_combine ? at::empty_like(resC) : resC;
+    at::Tensor mixedOut = at::empty({rows, 2048}, resC.options());
+    at::Tensor injOut = has_inject ? at::empty({rows, 4}, resC.options()) : at::empty({1, 4}, resC.options());
+    if (rows == 0) {
+        return {combOut, mixedOut, injOut};
+    }
+
+    rsi_launch_async(
+        "launch_rsi_decode_textgr_fused",
+        launch_rsi_decode_textgr_fused,
+        48U,
+        resC.data_ptr(),
+        blkC.data_ptr(),
+        injC.data_ptr(),
+        gammaC.data_ptr(),
+        wdC.data_ptr(),
+        wuC.data_ptr(),
+        workspace.data_ptr(),
+        combOut.data_ptr(),
+        mixedOut.data_ptr(),
+        injOut.data_ptr(),
+        static_cast<uint32_t>(rows),
+        static_cast<float>(eps),
+        has_combine ? 1U : 0U,
+        has_inject ? 1U : 0U,
+        weightShared,
+        prevInjIsFp32);
+    return {combOut, mixedOut, injOut};
 }
 
 }  // namespace rsi_ascendc

@@ -29,9 +29,11 @@ else
     done
 fi
 bash patches/deploy_patches.sh "$tmp/vllm-ascend"
+python3 config/wave6_overlay.py --prepare "$tmp"
 docker run --rm --pull never --runtime ascend --network none \
     -e TORCH_DEVICE_BACKEND_AUTOLOAD=0 \
     -v "$tmp/vllm-ascend:/vllm-workspace/vllm-ascend" \
+    -v "$RSI_ROOT/patches/wave6:/rsi/wave6:ro" \
     -v "$RSI_ROOT/proxy:/rsi/proxy:ro" -v "$tmp:/out" \
     -v /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro \
     --entrypoint /bin/bash "$IMAGE" -ec '
@@ -40,7 +42,8 @@ docker run --rm --pull never --runtime ascend --network none \
     cd /vllm-workspace/vllm-ascend/vllm_ascend/patch
     g++ -O3 -std=c++17 -pthread /rsi/proxy/rsi_pd_proxy.cpp -o /out/rsi_pd_proxy
     g++ -O3 -std=c++17 -pthread -fPIC -shared platform/patch_mm_opt/rsi_http_fast.cpp \
-        -o platform/patch_mm_opt/librsi_http_fast.so
+        -o platform/patch_mm_opt/librsi_http_fast.so -ldl
+    python3 /rsi/wave6/check_http.py ./platform/patch_mm_opt/librsi_http_fast.so
     cd worker/rsi_ascendc_ops
     # BASE_SRC can contain a build cache with paths to another checkout.
     cmake -S . -B /out/ops-build -DCMAKE_BUILD_TYPE=Release \

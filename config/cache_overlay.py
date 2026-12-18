@@ -1,4 +1,4 @@
-"""Prepare a separate cache_config.py for both 009 containers."""
+"""Prepare a separate cache_config.py for both 009 and Wave 6 backends."""
 import hashlib
 import json
 import sys

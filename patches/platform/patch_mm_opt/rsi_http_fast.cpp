@@ -2,7 +2,7 @@
 // Strictly inside `vllm_ascend/patch/platform/patch_mm_opt/` (ZERO edits to `vllm` or `img_server.py`).
 //
 // Compile on B1 inside container:
-//   g++ -O3 -std=c++17 -shared -fPIC -pthread rsi_http_fast.cpp -o librsi_http_fast.so
+//   g++ -O3 -std=c++17 -shared -fPIC -pthread rsi_http_fast.cpp -o librsi_http_fast.so -ldl
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -29,6 +29,223 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
+
+
+#include <csetjmp>
+#include <cstdio>
+#include <dlfcn.h>
+#include <sys/stat.h>
+
+namespace {
+
+struct RsiJpegErrMgr {
+    void (*error_exit)(void* cinfo);
+    void (*emit_message)(void* cinfo, int msg_level);
+    void (*output_message)(void* cinfo);
+    void (*format_message)(void* cinfo, char* buffer);
+    void (*reset_error_mgr)(void* cinfo);
+    int msg_code;
+    union { int i[8]; char s[80]; } msg_parm;
+    int trace_level;
+    long num_warnings;
+    const char* const* jpeg_message_table;
+    int last_jpeg_message;
+    const char* const* addon_message_table;
+    int first_addon_message;
+    int last_addon_message;
+    jmp_buf jb;
+};
+
+static void rsi_jpeg_err_exit(void* cinfo) {
+    RsiJpegErrMgr* err = *reinterpret_cast<RsiJpegErrMgr**>(cinfo);
+    longjmp(err->jb, 1);
+}
+
+struct RsiLibJpegApi {
+    bool ready{false};
+    void* (*std_err)(void*){nullptr};
+    void (*create_dec)(void*, int, size_t){nullptr};
+    void (*mem_src)(void*, const uint8_t*, unsigned long){nullptr};
+    int (*read_hdr)(void*, int){nullptr};
+    int (*start_dec)(void*){nullptr};
+    uint32_t (*read_scan)(void*, uint8_t**, uint32_t){nullptr};
+    int (*finish_dec)(void*){nullptr};
+    void (*destroy_dec)(void*){nullptr};
+
+    RsiLibJpegApi() {
+        const char* cands[] = {
+            "/usr/local/python3.12.13/lib/python3.12/site-packages/pillow.libs/libjpeg-80045241.so.62.4.0",
+            "libjpeg.so.62",
+        };
+        void* h = nullptr;
+        for (const char* p : cands) {
+            h = dlopen(p, RTLD_NOW | RTLD_LOCAL);
+            if (h) break;
+        }
+        if (!h) return;
+        std_err = reinterpret_cast<decltype(std_err)>(dlsym(h, "jpeg_std_error"));
+        create_dec = reinterpret_cast<decltype(create_dec)>(dlsym(h, "jpeg_CreateDecompress"));
+        mem_src = reinterpret_cast<decltype(mem_src)>(dlsym(h, "jpeg_mem_src"));
+        read_hdr = reinterpret_cast<decltype(read_hdr)>(dlsym(h, "jpeg_read_header"));
+        start_dec = reinterpret_cast<decltype(start_dec)>(dlsym(h, "jpeg_start_decompress"));
+        read_scan = reinterpret_cast<decltype(read_scan)>(dlsym(h, "jpeg_read_scanlines"));
+        finish_dec = reinterpret_cast<decltype(finish_dec)>(dlsym(h, "jpeg_finish_decompress"));
+        destroy_dec = reinterpret_cast<decltype(destroy_dec)>(dlsym(h, "jpeg_destroy_decompress"));
+        ready = (std_err && create_dec && mem_src && read_hdr && start_dec && read_scan && finish_dec && destroy_dec);
+    }
+};
+
+static const RsiLibJpegApi& get_libjpeg_api() {
+    static RsiLibJpegApi api;
+    return api;
+}
+
+static bool decode_jpeg_to_shm_raw(const uint8_t* data, size_t len, const std::string& raw_path) {
+    const auto& api = get_libjpeg_api();
+    if (!api.ready || !data || len < 16 || raw_path.empty()) return false;
+
+    RsiJpegErrMgr err{};
+    alignas(16) uint8_t cinfo[632] = {0};
+    api.std_err(&err);
+    err.error_exit = rsi_jpeg_err_exit;
+    *reinterpret_cast<void**>(cinfo) = &err;
+
+    bool created = false;
+    if (setjmp(err.jb) != 0) {
+        if (created) api.destroy_dec(cinfo);
+        return false;
+    }
+
+    api.create_dec(cinfo, 62, 632);
+    created = true;
+    api.mem_src(cinfo, data, static_cast<unsigned long>(len));
+    api.read_hdr(cinfo, 1);
+    *reinterpret_cast<int*>(cinfo + 64) = 2;  // JCS_RGB
+    api.start_dec(cinfo);
+
+    uint32_t ow = *reinterpret_cast<uint32_t*>(cinfo + 136);
+    uint32_t oh = *reinterpret_cast<uint32_t*>(cinfo + 140);
+    int oc = *reinterpret_cast<int*>(cinfo + 148);
+    if (ow == 0 || oh == 0 || oc != 3) {
+        api.destroy_dec(cinfo);
+        return false;
+    }
+
+    const size_t hw = static_cast<size_t>(ow) * static_cast<size_t>(oh);
+    thread_local std::vector<uint8_t> hwc;
+    thread_local std::vector<uint8_t> chw;
+    thread_local std::vector<uint8_t*> rows;
+    if (hwc.size() < hw * 3) hwc.resize(hw * 3);
+    if (chw.size() < hw * 3) chw.resize(hw * 3);
+    if (rows.size() < oh) rows.resize(oh);
+
+    for (uint32_t y = 0; y < oh; ++y) {
+        rows[y] = hwc.data() + static_cast<size_t>(y) * ow * 3;
+    }
+    uint32_t y = 0;
+    while (y < oh) {
+        uint32_t n = api.read_scan(cinfo, &rows[y], oh - y);
+        if (n == 0) break;
+        y += n;
+    }
+    api.finish_dec(cinfo);
+    api.destroy_dec(cinfo);
+    if (y != oh) return false;
+
+    uint8_t* __restrict rP = chw.data();
+    uint8_t* __restrict gP = chw.data() + hw;
+    uint8_t* __restrict bP = chw.data() + 2 * hw;
+    const uint8_t* __restrict s = hwc.data();
+    for (size_t i = 0; i < hw; ++i) {
+        rP[i] = s[3 * i + 0];
+        gP[i] = s[3 * i + 1];
+        bP[i] = s[3 * i + 2];
+    }
+
+    static std::atomic<uint64_t> tmp_seq{1};
+    std::string tmp_path = raw_path + ".cpp." + std::to_string(tmp_seq.fetch_add(1));
+    int fd = open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) return false;
+    const uint8_t* wp = chw.data();
+    size_t rem = hw * 3;
+    bool wok = true;
+    while (rem > 0) {
+        ssize_t w = write(fd, wp, rem);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            wok = false;
+            break;
+        }
+        wp += w;
+        rem -= static_cast<size_t>(w);
+    }
+    close(fd);
+    if (!wok || rename(tmp_path.c_str(), raw_path.c_str()) != 0) {
+        unlink(tmp_path.c_str());
+        return false;
+    }
+    return true;
+}
+
+class RsiCppDecodePool {
+public:
+    RsiCppDecodePool() {
+        const char* env = std::getenv("RSI_CPP_DECODE_THREADS");
+        int nth = env ? std::atoi(env) : 16;
+        nth = std::max(2, std::min(32, nth));
+        workers_.reserve(nth);
+        for (int i = 0; i < nth; ++i) {
+            workers_.emplace_back([this]() { run(); });
+        }
+    }
+    ~RsiCppDecodePool() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        for (auto& t : workers_) if (t.joinable()) t.join();
+    }
+    struct Job {
+        std::shared_ptr<void> keepalive;
+        const uint8_t* data;
+        size_t len;
+        std::string raw_path;
+    };
+    void enqueue(Job&& j) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            q_.push_back(std::move(j));
+        }
+        cv_.notify_one();
+    }
+private:
+    void run() {
+        while (true) {
+            Job j;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [&]() { return stop_ || !q_.empty(); });
+                if (stop_ && q_.empty()) return;
+                j = std::move(q_.front());
+                q_.pop_front();
+            }
+            decode_jpeg_to_shm_raw(j.data, j.len, j.raw_path);
+        }
+    }
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<Job> q_;
+    std::vector<std::thread> workers_;
+    bool stop_{false};
+};
+
+static RsiCppDecodePool& get_decode_pool() {
+    static RsiCppDecodePool pool;
+    return pool;
+}
+
+}  // namespace
 
 namespace {
 
@@ -92,7 +309,7 @@ static int parse_exif_orientation(const uint8_t* p, size_t len) {
     return 1;
 }
 
-static bool parse_jpeg_size(const uint8_t* data, size_t n, int& out_w, int& out_h) {
+static bool parse_jpeg_size(const uint8_t* data, size_t n, int& out_w, int& out_h, int* out_orient = nullptr) {
     if (n < 16 || data[0] != 0xFF || data[1] != 0xD8) return false;
     size_t pos = 2;
     int orient = 1;
@@ -112,12 +329,14 @@ static bool parse_jpeg_size(const uint8_t* data, size_t n, int& out_w, int& out_
                    (marker >= 0xC5 && marker <= 0xC7) ||
                    (marker >= 0xC9 && marker <= 0xCB) ||
                    (marker >= 0xCD && marker <= 0xCF)) {
-            if (seg_len >= 7) {
+            if (seg_len >= 8) {
                 int h = (data[pos + 3] << 8) | data[pos + 4];
                 int w = (data[pos + 5] << 8) | data[pos + 6];
+                int nf = data[pos + 7];
                 if (orient >= 5 && orient <= 8) std::swap(w, h);
                 out_w = w;
                 out_h = h;
+                if (out_orient) *out_orient = (nf == 1 || nf == 3) ? orient : 99;
                 return (w > 0 && h > 0);
             }
         }
@@ -134,6 +353,9 @@ struct FetchItem {
     bool ok{false};
     int w{0};
     int h{0};
+    std::string raw_path;
+    bool decode_in_cpp{false};
+    int decoded_in_cpp{0};
     std::vector<uint8_t> body;
 };
 
@@ -302,6 +524,55 @@ public:
         return 1;
     }
 
+
+    uint64_t submit_batch_decode(const char* host, int port, int n, const char** paths, const char** raw_paths) {
+        auto batch = std::make_shared<FetchBatch>();
+        batch->id = next_id_.fetch_add(1);
+        batch->items.resize(n);
+        batch->remaining.store(n);
+        std::string hstr(host);
+        const bool can_cpp_dec = get_libjpeg_api().ready;
+        for (int i = 0; i < n; ++i) {
+            batch->items[i].host = hstr;
+            batch->items[i].port = port;
+            batch->items[i].path = paths[i] ? paths[i] : "/";
+            if (can_cpp_dec && raw_paths && raw_paths[i] && raw_paths[i][0] != '\0') {
+                batch->items[i].raw_path = raw_paths[i];
+                batch->items[i].decode_in_cpp = true;
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            batches_[batch->id] = batch;
+            for (int i = 0; i < n; ++i) {
+                pending_.push_back(TaskRef{batch, i});
+            }
+        }
+        uint64_t one = 1;
+        (void)write(evfd_, &one, sizeof(one));
+        return batch->id;
+    }
+
+    int get_item_ex(uint64_t id, int idx, int* out_ok, int* out_w, int* out_h,
+                    int* out_decoded_in_cpp, const uint8_t** out_ptr, size_t* out_len) {
+        std::shared_ptr<FetchBatch> batch;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = batches_.find(id);
+            if (it == batches_.end()) return 0;
+            batch = it->second;
+        }
+        if (idx < 0 || idx >= static_cast<int>(batch->items.size())) return 0;
+        const auto& it = batch->items[idx];
+        *out_ok = it.ok ? 1 : 0;
+        *out_w = it.w;
+        *out_h = it.h;
+        *out_decoded_in_cpp = it.decoded_in_cpp;
+        *out_ptr = (it.decoded_in_cpp || it.body.empty()) ? nullptr : it.body.data();
+        *out_len = it.decoded_in_cpp ? 0 : it.body.size();
+        return 1;
+    }
+
     void free_batch(uint64_t id) {
         std::lock_guard<std::mutex> lk(mu_);
         batches_.erase(id);
@@ -312,10 +583,17 @@ private:
         auto& item = tr.batch->items[tr.idx];
         item.ok = ok;
         if (ok && !item.body.empty()) {
-            int w = 0, h = 0;
-            if (parse_jpeg_size(item.body.data(), item.body.size(), w, h)) {
+            int w = 0, h = 0, orient = 1;
+            if (parse_jpeg_size(item.body.data(), item.body.size(), w, h, &orient)) {
                 item.w = w;
                 item.h = h;
+                if (item.decode_in_cpp && orient == 1 && !item.raw_path.empty() &&
+                    item.body.size() >= 16 && item.body[0] == 0xFF && item.body[1] == 0xD8) {
+                    item.decoded_in_cpp = 1;
+                    get_decode_pool().enqueue(RsiCppDecodePool::Job{
+                        tr.batch, item.body.data(), item.body.size(), item.raw_path
+                    });
+                }
             }
         }
         {
@@ -660,9 +938,148 @@ int rsi_http_get_item(uint64_t batch_id, int idx, int* out_ok, int* out_w, int* 
     return get_engine().get_item(batch_id, idx, out_ok, out_w, out_h, out_ptr, out_len);
 }
 
+uint64_t rsi_http_submit_batch_decode(const char* host, int port, int n, const char** paths, const char** raw_paths) {
+    if (!host || port <= 0 || n <= 0 || !paths) return 0;
+    return get_engine().submit_batch_decode(host, port, n, paths, raw_paths);
+}
+
+int rsi_http_get_item_ex(uint64_t batch_id, int idx, int* out_ok, int* out_w, int* out_h,
+                         int* out_decoded_in_cpp, const uint8_t** out_ptr, size_t* out_len) {
+    return get_engine().get_item_ex(batch_id, idx, out_ok, out_w, out_h, out_decoded_in_cpp, out_ptr, out_len);
+}
+
+int rsi_http_has_cpp_jpeg_decode() {
+    return get_libjpeg_api().ready ? 1 : 0;
+}
+
 void rsi_http_free_batch(uint64_t batch_id) {
     if (batch_id == 0) return;
     get_engine().free_batch(batch_id);
+}
+
+}  // extern "C"
+
+
+// ============================================================================
+// Wave 5 Host C++17 Helpers:
+//   1. rsi_read_raw_file: zero-GIL open+fstat+read directly into tensor buffer
+//   2. rsi_b64_decode_u32_validate: single-pass base64 -> uint32 + max < vocab
+// ============================================================================
+#include <sys/stat.h>
+
+static const int8_t kB64Table[256] = {
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,
+    52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-2,-1,-1,
+    -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
+    15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+    -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
+    41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
+};
+
+extern "C" {
+
+int64_t rsi_stat_file_size(const char* path) {
+    if (!path) return -1;
+    struct stat st;
+    if (::stat(path, &st) != 0) return -1;
+    return static_cast<int64_t>(st.st_size);
+}
+
+int64_t rsi_read_raw_file(const char* path, uint8_t* dst, size_t dst_cap) {
+    if (!path || !dst || dst_cap == 0) return -1;
+    int fd = ::open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    size_t total = 0;
+    while (total < dst_cap) {
+        ssize_t n = ::read(fd, dst + total, dst_cap - total);
+        if (n > 0) {
+            total += static_cast<size_t>(n);
+        } else if (n == 0) {
+            break;
+        } else {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            return -1;
+        }
+    }
+    ::close(fd);
+    return static_cast<int64_t>(total);
+}
+
+int rsi_b64_decode_u32_validate(
+    const char* b64,
+    size_t b64_len,
+    uint32_t vocab_size,
+    uint32_t* out_ids,
+    size_t max_ids,
+    size_t* out_count) {
+    if (!b64 || !out_ids || !out_count || b64_len == 0 || (b64_len & 3U) != 0U) {
+        return -1;
+    }
+    size_t pad = 0;
+    if (b64[b64_len - 1] == '=') pad++;
+    if (b64_len >= 2 && b64[b64_len - 2] == '=') pad++;
+    const size_t raw_bytes = (b64_len / 4U) * 3U - pad;
+    if ((raw_bytes & 3U) != 0U) return -2;
+    const size_t n_ids = raw_bytes / 4U;
+    if (n_ids == 0 || n_ids > max_ids) return -3;
+
+    uint8_t* dst = reinterpret_cast<uint8_t*>(out_ids);
+    size_t out_pos = 0;
+    const size_t full_groups = (pad > 0) ? (b64_len / 4U - 1U) : (b64_len / 4U);
+    for (size_t g = 0; g < full_groups; ++g) {
+        const int8_t a = kB64Table[static_cast<uint8_t>(b64[4 * g + 0])];
+        const int8_t b = kB64Table[static_cast<uint8_t>(b64[4 * g + 1])];
+        const int8_t c = kB64Table[static_cast<uint8_t>(b64[4 * g + 2])];
+        const int8_t d = kB64Table[static_cast<uint8_t>(b64[4 * g + 3])];
+        if ((a | b | c | d) < 0) return -4;
+        const uint32_t v = (static_cast<uint32_t>(a) << 18) |
+                           (static_cast<uint32_t>(b) << 12) |
+                           (static_cast<uint32_t>(c) << 6) |
+                           static_cast<uint32_t>(d);
+        dst[out_pos + 0] = static_cast<uint8_t>((v >> 16) & 0xFFU);
+        dst[out_pos + 1] = static_cast<uint8_t>((v >> 8) & 0xFFU);
+        dst[out_pos + 2] = static_cast<uint8_t>(v & 0xFFU);
+        out_pos += 3;
+    }
+    if (pad > 0) {
+        const size_t off = full_groups * 4U;
+        const int8_t a = kB64Table[static_cast<uint8_t>(b64[off + 0])];
+        const int8_t b = kB64Table[static_cast<uint8_t>(b64[off + 1])];
+        if ((a | b) < 0) return -4;
+        if (pad == 1) {
+            const int8_t c = kB64Table[static_cast<uint8_t>(b64[off + 2])];
+            if (c < 0) return -4;
+            const uint32_t v = (static_cast<uint32_t>(a) << 18) |
+                               (static_cast<uint32_t>(b) << 12) |
+                               (static_cast<uint32_t>(c) << 6);
+            dst[out_pos + 0] = static_cast<uint8_t>((v >> 16) & 0xFFU);
+            dst[out_pos + 1] = static_cast<uint8_t>((v >> 8) & 0xFFU);
+            out_pos += 2;
+        } else {
+            const uint32_t v = (static_cast<uint32_t>(a) << 18) |
+                               (static_cast<uint32_t>(b) << 12);
+            dst[out_pos + 0] = static_cast<uint8_t>((v >> 16) & 0xFFU);
+            out_pos += 1;
+        }
+    }
+    if (vocab_size > 0) {
+        for (size_t i = 0; i < n_ids; ++i) {
+            if (out_ids[i] >= vocab_size) return -5;
+        }
+    }
+    *out_count = n_ids;
+    return 0;
 }
 
 }  // extern "C"
