@@ -1,0 +1,1781 @@
+--- a/vllm-ascend/vllm_ascend/attention/gdn.py
++++ b/vllm-ascend/vllm_ascend/attention/gdn.py
+@@ -307,12 +307,17 @@
+     # (sequence, slot) pair on device. The output length is host-known
+     # (total_tokens), so this path stays sync-free, unlike masked_select or
+     # a CPU compaction whose output shape depends on device data.
++    if num_seqs == 1 and total_tokens <= num_slots:
++        return state_indices[0, :total_tokens].contiguous()
+     qsl = query_start_loc[: num_seqs + 1]
+     lens = (qsl[1:] - qsl[:-1]).clamp_(min=0, max=num_slots)
+     bounds = lens.cumsum(0)
+     starts = bounds - lens
+     token_ids = torch.arange(total_tokens, device=state_indices.device, dtype=qsl.dtype)
+-    seq_ids = torch.searchsorted(bounds, token_ids, right=True).clamp_(max=num_seqs - 1)
++    if num_seqs <= 256 and hasattr(torch.ops, "rsi_ascendc") and hasattr(torch.ops.rsi_ascendc, "searchsorted_right_clamp"):
++        seq_ids = torch.ops.rsi_ascendc.searchsorted_right_clamp(bounds, token_ids)
++    else:
++        seq_ids = torch.searchsorted(bounds, token_ids, right=True).clamp_(max=num_seqs - 1)
+     slot_ids = (token_ids - starts[seq_ids]).clamp_(min=0, max=num_slots - 1)
+     return state_indices[seq_ids, slot_ids].contiguous()
+
+--- a/vllm-ascend/vllm_ascend/attention/gdn_attn_builder.py
++++ b/vllm-ascend/vllm_ascend/attention/gdn_attn_builder.py
+@@ -1257,7 +1257,10 @@
+                 checkpoint = self.checkpoint_builder.build(m, prefill_rows)
+                 if checkpoint is not None:
+                     # Do not round at a boundary without a reserved cache page.
+-                    checkpoint.checkpoint_offsets.masked_fill_(checkpoint.state_indices == NULL_BLOCK_ID, 0)
++                    if hasattr(torch.ops, "rsi_ascendc") and hasattr(torch.ops.rsi_ascendc, "mask_zero_eq") and checkpoint.checkpoint_offsets.is_contiguous():
++                        torch.ops.rsi_ascendc.mask_zero_eq(checkpoint.checkpoint_offsets, checkpoint.state_indices, int(NULL_BLOCK_ID))
++                    else:
++                        checkpoint.checkpoint_offsets.masked_fill_(checkpoint.state_indices == NULL_BLOCK_ID, 0)
+             if self._USE_COMMON_KERNEL_METADATA:
+                 non_spec_chunked_prefill_metadata = _build_non_spec_chunked_prefill_metadata(
+                     self,
+--- a/vllm-ascend/vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake/pull_worker.py
++++ b/vllm-ascend/vllm_ascend/distributed/kv_transfer/kv_p2p/mooncake/pull_worker.py
+@@ -853,7 +853,9 @@
+         return [block_id * scale + offset for block_id in block_ids for offset in range(scale)]
+
+     def _select_remote_tp_rank(self, candidate_tp_ranks: list[int], selection_index: int) -> int:
+-        """Select a replicated producer TP rank using round-robin."""
++        """Prefer same producer TP rank to avoid extra serial cross-rank HixlBatchGet."""
++        if self.tp_rank in candidate_tp_ranks:
++            return self.tp_rank
+         return candidate_tp_ranks[selection_index % len(candidate_tp_ranks)]
+
+     def _compute_group_block_ids(
+--- a/vllm-ascend/vllm_ascend/models/qwen4_exp/hc_fused.py
++++ b/vllm-ascend/vllm_ascend/models/qwen4_exp/hc_fused.py
+@@ -308,3 +308,191 @@
+                 )
+     if nz_modules:
+         logger.info("Prepared TextGR FRACTAL_NZ copies for %d modules (%d bytes)", nz_modules, nz_bytes)
++
++    import os as _os
++    if _os.environ.get("RSI_DECODE_P2P_AR_HC", "0") == "1":
++        try:
++            from vllm.distributed.parallel_state import get_tp_group
++            tp_ws = int(get_tp_group().world_size)
++        except Exception:
++            tp_ws = 1
++        if tp_ws == 4:
++            # Find backbone Qwen4ExpModel (either model.model or model.language_model.model)
++            backbone = getattr(getattr(model, "language_model", model), "model", None)
++            if backbone is not None and not getattr(backbone, "use_hc_sequence_parallel", False):
++                layers = getattr(backbone, "layers", None)
++                if layers is not None and len(layers) >= 1:
++                    attn_armed = 0
++                    moe_armed = 0
++                    n_layers = len(layers)
++                    for i, layer in enumerate(layers):
++                        # 1. Attention output -> layer.mlp_hyper_connection.combine_and_mix
++                        mlp_hc = getattr(layer, "mlp_hyper_connection", None)
++                        proj = None
++                        if getattr(layer, "linear_attn", None) is not None:
++                            proj = getattr(layer.linear_attn, "out_proj", None)
++                        elif getattr(layer, "self_attn", None) is not None:
++                            proj = getattr(layer.self_attn, "o_proj", None)
++                        if (
++                            proj is not None
++                            and getattr(proj, "reduce_results", False)
++                            and isinstance(mlp_hc, AscendTextGatedResidual)
++                            and getattr(mlp_hc, "_rsi_tgr_ready", False)
++                        ):
++                            proj.reduce_results = False
++                            mlp_hc._w5_fused_decode_ar = True
++                            attn_armed += 1
++
++                        # 2. MoE output (Target layers 1..N-1 when RSI_W7_FUSE_L12_MOE_AR=1, else 3..N-1; L0->L1 guarded by nxt.ple!)
++                        _min_moe_l = 1 if _os.environ.get("RSI_W7_FUSE_L12_MOE_AR", "0") == "1" else 3
++                        if i >= _min_moe_l or n_layers == 1:
++                            mlp = getattr(layer, "mlp", None)
++                            experts = getattr(mlp, "experts", None) if mlp is not None else None
++                            if (
++                                experts is not None
++                                and not getattr(mlp, "replicate_shared_expert", False)
++                                and not getattr(getattr(experts, "moe_config", None), "is_sequence_parallel", False)
++                            ):
++                                next_hc = None
++                                if i + 1 < n_layers:
++                                    nxt = layers[i + 1]
++                                    if getattr(nxt, "ple", None) is None:
++                                        next_hc = getattr(nxt, "attn_hyper_connection", None)
++                                else:
++                                    next_hc = getattr(backbone, "hyper_connection_mixer", None)
++                                if isinstance(next_hc, AscendTextGatedResidual) and getattr(next_hc, "_rsi_tgr_ready", False):
++                                    experts._w5_skip_final_ar = True
++                                    next_hc._w5_fused_decode_ar = True
++                                    if (
++                                        _os.environ.get("RSI_W7_DECODE_FUSED_SHARED_AR", "0") == "1"
++                                        and getattr(experts, "ascend_shared_experts", None) is not None
++                                        and getattr(experts, "routed_output_transform", None) is None
++                                        and getattr(experts, "zero_expert", None) is None
++                                        and not getattr(experts, "_megamoe_shared_expert_fused", False)
++                                    ):
++                                        experts._w7_defer_shared_add = True
++                                    moe_armed += 1
++                                elif (
++                                    n_layers == 1
++                                    and _os.environ.get("RSI_W7_MTP_MIXER_P2P", "0") == "1"
++                                    and isinstance(next_hc, GatedResidual)
++                                    and not getattr(next_hc, "use_combine", True)
++                                    and hasattr(next_hc, "hc_norm")
++                                    and hasattr(torch.ops.vllm, "rsi_decode_ar_hc_combine_norm")
++                                    and not getattr(next_hc, "_w7_mtp_mixer_p2p_armed", False)
++                                ):
++                                    # Precompute GemmaRMSNorm gamma_plus_1 = weight + 1.0 (FP32) + FRACTAL_NZ down/up
++                                    import torch_npu as _tnpu
++                                    _g_p1 = (next_hc.hc_norm.weight.detach().float() + 1.0).contiguous()
++                                    next_hc._w7_gamma_p1 = _g_p1
++                                    _eps = float(next_hc.config.rms_norm_eps)
++                                    _hc_c = int(next_hc.hc_count)
++                                    _orig_cm = next_hc.combine_and_mix
++                                    def _make_mtp_cm(mod, g_p1, eps_v, hc_cnt, orig_fn):
++                                        from vllm.models.qwen4_exp.amd.hyperconnection import hc_silu, hc_gate_mix
++                                        from vllm.distributed import tensor_model_parallel_all_reduce
++                                        def _mtp_combine_and_mix(hidden_states, prev_block_output, prev_injection):
++                                            if isinstance(prev_block_output, tuple):
++                                                _br, _bs = prev_block_output
++                                                if (
++                                                    prev_injection is not None
++                                                    and hidden_states.device.type == "npu"
++                                                    and hidden_states.dtype == torch.bfloat16
++                                                    and _br.dtype == torch.bfloat16
++                                                    and _bs.dtype == torch.bfloat16
++                                                    and hasattr(torch.ops.vllm, "rsi_decode_ar_add_hc_combine_norm")
++                                                ):
++                                                    combined, xn = torch.ops.vllm.rsi_decode_ar_add_hc_combine_norm(
++                                                        _br, _bs, hidden_states, prev_injection, g_p1, eps_v, hc_cnt,
++                                                    )
++                                                    lowrank = mod.input_mix_weight_down(xn)
++                                                    lowrank = hc_silu(lowrank, hc_cnt)
++                                                    gate = mod.input_mix_weight_up(lowrank)
++                                                    block_input = hc_gate_mix(xn, gate, hc_cnt)
++                                                    return combined, block_input, None
++                                                prev_block_output = _br + _bs
++                                            if (
++                                                prev_block_output is not None
++                                                and prev_injection is not None
++                                                and hidden_states.device.type == "npu"
++                                                and hidden_states.dtype == torch.bfloat16
++                                                and prev_block_output.dtype == torch.bfloat16
++                                            ):
++                                                combined, xn = torch.ops.vllm.rsi_decode_ar_hc_combine_norm(
++                                                    prev_block_output,
++                                                    hidden_states,
++                                                    prev_injection,
++                                                    g_p1,
++                                                    eps_v,
++                                                    hc_cnt,
++                                                )
++                                                lowrank = mod.input_mix_weight_down(xn)
++                                                lowrank = hc_silu(lowrank, hc_cnt)
++                                                gate = mod.input_mix_weight_up(lowrank)
++                                                block_input = hc_gate_mix(xn, gate, hc_cnt)
++                                                return combined, block_input, None
++                                            if prev_block_output is not None:
++                                                prev_block_output = tensor_model_parallel_all_reduce(prev_block_output)
++                                            return orig_fn(hidden_states, prev_block_output, prev_injection)
++                                        return _mtp_combine_and_mix
++                                    next_hc.combine_and_mix = _make_mtp_cm(next_hc, _g_p1, _eps, _hc_c, _orig_cm)
++                                    next_hc._w7_mtp_mixer_p2p_armed = True
++                                    experts._w5_skip_final_ar = True
++                                    if (
++                                        _os.environ.get("RSI_W7_DECODE_FUSED_SHARED_AR", "0") == "1"
++                                        and getattr(experts, "ascend_shared_experts", None) is not None
++                                        and getattr(experts, "routed_output_transform", None) is None
++                                        and getattr(experts, "zero_expert", None) is None
++                                        and not getattr(experts, "_megamoe_shared_expert_fused", False)
++                                    ):
++                                        experts._w7_defer_shared_add = True
++                                    moe_armed += 1
++                    logger.info(
++                        "[W5 Point E] ARMED 4-NPU Direct-HCCS Fused AR+HC on Decode! attn=%d/%d moe=%d/%d total=%d/%d (T<=16 active, T>16 auto HCCL)",
++                        attn_armed, n_layers, moe_armed, n_layers, attn_armed + moe_armed, 2 * n_layers,
++                    )
++
++
++    if _os.environ.get("RSI_MTP_REPLICATE_FC", "0") == "1":
++        try:
++            import torch.nn.functional as _F
++            import torch_npu as _tnpu
++            from vllm.distributed import tensor_model_parallel_all_gather
++            from vllm.distributed.parallel_state import get_tp_group
++            if int(get_tp_group().world_size) > 1:
++                _bb = getattr(getattr(model, "language_model", model), "model", None)
++                if _bb is not None:
++                    _rep_names = []
++                    for _attr in ("fc_embedding", "fc_hidden"):
++                        _lin = getattr(_bb, _attr, None)
++                        if _lin is None or getattr(_lin, "_w7_replicated_fc", False):
++                            continue
++                        _w = getattr(_lin, "weight", None)
++                        if _w is None or _w.dtype != torch.bfloat16 or not getattr(_lin, "gather_output", False):
++                            continue
++                        if getattr(_lin, "bias", None) is not None:
++                            continue
++                        _w_nd = _tnpu.npu_format_cast(_w.data, 2).contiguous()
++                        _w_full = tensor_model_parallel_all_gather(_w_nd, dim=0).contiguous()
++                        _prev_fmt = bool(getattr(_tnpu.npu.config, "allow_internal_format", False))
++                        try:
++                            _tnpu.npu.config.allow_internal_format = True
++                            _w_nz = _tnpu.npu_format_cast(_w_full, 29)
++                        except Exception:
++                            _w_nz = _w_full
++                        finally:
++                            _tnpu.npu.config.allow_internal_format = _prev_fmt
++                        _lin._w7_full_w_nz = _w_nz
++                        _lin._w7_replicated_fc = True
++                        _ret_bias = bool(getattr(_lin, "return_bias", False))
++                        def _make_fwd(w_ref, ret_b):
++                            def _fwd(x):
++                                y = _F.linear(x, w_ref)
++                                return (y, None) if ret_b else y
++                            return _fwd
++                        _lin.forward = _make_fwd(_w_nz, _ret_bias)
++                        _rep_names.append(f"{_attr}{tuple(_w_full.shape)}")
++                    if _rep_names:
++                        logger.info("[Wave 7.2] Replicated MTP FC weights to BF16 FRACTAL_NZ (ZERO hcom_allGather!): %s", _rep_names)
++        except Exception as _exc:
++            logger.warning("[Wave 7.2] MTP replicate FC skipped: %s", _exc)
+--- a/vllm-ascend/vllm_ascend/models/qwen4_exp/input_adapter.py
++++ b/vllm-ascend/vllm_ascend/models/qwen4_exp/input_adapter.py
+@@ -15,6 +15,9 @@
+ from typing import Any
+
+ import torch
++
++# Wave 7.4: (data_ptr, device) -> (max_tokens, stride0, contiguous [max_tokens, 1, 3] int64 buffer)
++_W7_PREPARED_POS_ROWS: dict[tuple[int, torch.device], tuple[int, int, torch.Tensor]] = {}
+
+ from vllm_ascend.ops.gbsa import generic_block_sparse_attention_metadata
+
+@@ -171,6 +174,30 @@
+             positions = positions[:, :num_tokens]
+         else:
+             raise ValueError("QSA positions must be one- or two-dimensional")
++        import os as _os_pos
++        if (
++            _os_pos.environ.get("RSI_W7_ZERO_QSA_TRANSPOSE", "0") == "1"
++            and positions.ndim == 2
++            and positions.shape[0] == 3
++            and positions.device.type == "npu"
++            and int(positions.stride(1)) == 1
++            and num_tokens > 0
++        ):
++            _pb_map = getattr(self, "_w7_pos_rows_buffers", None)
++            if _pb_map is None:
++                _pb_map = {}
++                self._w7_pos_rows_buffers = _pb_map
++            _pb_key = (positions.device, int(num_tokens))
++            _pb = _pb_map.get(_pb_key)
++            if _pb is None:
++                _pb = torch.empty((int(num_tokens), 1, 3), dtype=torch.int64, device=positions.device)
++                _pb_map[_pb_key] = _pb
++            _pb.copy_(positions.transpose(0, 1).unsqueeze(1))
++            _W7_PREPARED_POS_ROWS[(positions.data_ptr(), positions.device)] = (
++                int(num_tokens),
++                int(positions.stride(0)),
++                _pb,
++            )
+         prepared_by_cache: dict[tuple[object, ...], torch.Tensor] = {}
+         for layer in self._layers:
+             if layer.layer_name.startswith("mtp."):
+@@ -213,8 +240,12 @@
+         metadata: dict[str, Any],
+         *,
+         full_graph: bool,
++        seq_lens_ub: Any = None,
++        max_seq_len: int | None = None,
+     ) -> None:
+         """Attach QSA schedules to model metadata before graph replay."""
++        self._w7_cur_seq_lens_ub = seq_lens_ub
++        self._w7_cur_max_seq_len = max_seq_len
+         prepared_this_step: dict[tuple[object, ...], torch.Tensor] = {}
+         for layer in self._layers:
+             main = metadata.get(layer.layer_name)
+@@ -398,6 +429,51 @@
+         if prepared is not None:
+             main.qsa_gbsa_metadata = prepared
+             return
++        import os as _os
++        _w7_gbsa_blk_key = None
++        if (
++            _os.environ.get("RSI_W7_GBSA_META_CACHE", "0") == "1"
++            and full_graph
++            and graph_cu_q is not None
++            and fixed_width > 0
++            and not (request_layout and graph_cu_q is None)
++        ):
++            _sl_ub = getattr(self, "_w7_cur_seq_lens_ub", None)
++            if _sl_ub is None and requests == 1:
++                _msl = getattr(self, "_w7_cur_max_seq_len", None)
++                if _msl is None:
++                    _msl = getattr(main, "max_seq_len", None)
++                if _msl is not None and int(_msl) > 0:
++                    _sl_ub = (int(_msl),)
++            if _sl_ub is not None:
++                _ub_arr = _sl_ub.numpy() if hasattr(_sl_ub, "numpy") else _sl_ub
++                if len(_ub_arr) >= requests:
++                    _min_sat = max_groups * GBSA_COMPRESS_RATIO + 16
++                    _ok = True
++                    _blks = []
++                    for _ri in range(requests):
++                        _sv = int(_ub_arr[_ri])
++                        _rem = _sv & 63
++                        if _sv < _min_sat or _rem < 10 or _rem > 55:
++                            _ok = False
++                            break
++                        _blks.append(_sv >> 6)
++                    if _ok:
++                        _w7_gbsa_blk_key = tuple(_blks)
++                        _active = getattr(self, "_w7_gbsa_active", None)
++                        if _active is not None:
++                            _hit = _active.get(signature)
++                            if _hit is not None and _hit[0] == _w7_gbsa_blk_key:
++                                main.qsa_gbsa_metadata = _hit[1]
++                                prepared_this_step[signature] = _hit[1]
++                                if not getattr(self, "_w7_gbsa_hit_logged", False):
++                                    self._w7_gbsa_hit_logged = True
++                                    import logging as _logging
++                                    _logging.getLogger("input_adapter").info(
++                                        "[Wave 7.3] HIT 64-tok block-invariant GBSA metadata cache! reqs=%d blks=%s",
++                                        requests, _w7_gbsa_blk_key,
++                                    )
++                                return
+         if graph_cu_q is not None and graph_offsets is not None and not fixed_width:
+             graph_cu_q.copy_(graph_offsets)
+         token_to_req = raw.token_to_req[:rows].to(torch.int64)
+@@ -413,14 +489,30 @@
+         sparse_count = counts.unsqueeze(0).expand(num_kv_heads, -1).contiguous()
+         # Metadata generation consumes the GBSA geometry and counts.  Selected
+         # indices are produced later by LI and passed to the attention operator.
+-        sparse_idx = torch.zeros(
+-            (num_kv_heads, rows, max_groups),
+-            dtype=torch.int32,
+-            device=positions.device,
+-        )
++        _si_cache = getattr(self, "_w7_zero_sparse_idx_cache", None)
++        if _si_cache is None:
++            _si_cache = {}
++            self._w7_zero_sparse_idx_cache = _si_cache
++        _si_key = (positions.device, num_kv_heads, rows, max_groups)
++        sparse_idx = _si_cache.get(_si_key)
++        if sparse_idx is None:
++            sparse_idx = torch.zeros(
++                (num_kv_heads, rows, max_groups),
++                dtype=torch.int32,
++                device=positions.device,
++            )
++            _si_cache[_si_key] = sparse_idx
+         kv_lengths = raw.seq_lens
+         if cu_q is None:
+-            cu_q = torch.arange(rows + 1, dtype=torch.int64, device=positions.device)
++            _cq_cache = getattr(self, "_w7_cu_q_cache", None)
++            if _cq_cache is None:
++                _cq_cache = {}
++                self._w7_cu_q_cache = _cq_cache
++            _cq_key = (positions.device, rows)
++            cu_q = _cq_cache.get(_cq_key)
++            if cu_q is None:
++                cu_q = torch.arange(rows + 1, dtype=torch.int64, device=positions.device)
++                _cq_cache[_cq_key] = cu_q
+             kv_lengths = visible
+         common = dict(
+             cu_seqlens_q=cu_q,
+@@ -449,6 +541,14 @@
+             generated if request_layout and graph_cu_q is None else self._persistent_metadata(signature, generated)
+         )
+         prepared_this_step[signature] = main.qsa_gbsa_metadata
++        _active = getattr(self, "_w7_gbsa_active", None)
++        if _active is None:
++            _active = {}
++            self._w7_gbsa_active = _active
++        if _w7_gbsa_blk_key is not None and not (request_layout and graph_cu_q is None):
++            _active[signature] = (_w7_gbsa_blk_key, main.qsa_gbsa_metadata)
++        else:
++            _active.pop(signature, None)
+
+
+ __all__ = ["Qwen4ExpPreparedInputAdapter"]
+--- a/vllm-ascend/vllm_ascend/models/qwen4_exp/model_state.py
++++ b/vllm-ascend/vllm_ascend/models/qwen4_exp/model_state.py
+@@ -123,20 +123,67 @@
+         full_graph = cudagraph_mode == CUDAGraphMode.FULL
+         with qsa_metadata_build_scope(full_graph=full_graph):
+             metadata = super().prepare_attn(*args, **kwargs)
+-        self.qsa_prepared_input_adapter.prepare_attention_metadata(metadata, full_graph=full_graph)
++        _ib = kwargs.get("input_batch") if "input_batch" in kwargs else (args[0] if len(args) > 0 else None)
++        _sl_ub = getattr(_ib, "seq_lens_cpu_upper_bound", None) if _ib is not None else None
++        _msl = getattr(_ib, "max_seq_len", None) if _ib is not None else None
++        if _msl is None and len(args) > 2:
++            _msl = getattr(args[2], "max_seq_len", None)
++        self.qsa_prepared_input_adapter.prepare_attention_metadata(
++            metadata, full_graph=full_graph, seq_lens_ub=_sl_ub, max_seq_len=_msl
++        )
+         return metadata
+
+     def _uses_global_mamba_pcp(self) -> bool:
+         return True
+
+     def _prepare_ngram_context(self, input_batch, req_states):
++        if (
++            not getattr(input_batch, "is_dummy", False)
++            and hasattr(torch.ops, "rsi_ascendc")
++            and hasattr(torch.ops.rsi_ascendc, "ngram_context_gather")
++            and self.ngram_context_offsets.numel() <= 16
++        ):
++            num_reqs = int(input_batch.num_reqs)
++            if input_batch.pcp is None:
++                context = self.ngram_context
++                num_reqs_padded = int(context.size(0))
++                torch.ops.rsi_ascendc.ngram_context_gather(
++                    req_states.all_token_ids.gpu,
++                    input_batch.idx_mapping,
++                    req_states.num_computed_tokens.gpu,
++                    self.ngram_context_offsets,
++                    context,
++                    num_reqs,
++                    num_reqs_padded,
++                    int(self.ngram_eos_token_id),
++                    True,
++                )
++                return context
++            else:
++                num_reqs_padded = int(input_batch.num_reqs_after_padding)
++                context = self.ngram_context[:num_reqs_padded]
++                if num_reqs > 0:
++                    starts = (input_batch.seq_lens[:num_reqs] - input_batch.query_start_loc[: num_reqs + 1].diff()).to(torch.int32)
++                else:
++                    starts = input_batch.seq_lens[:1]
++                torch.ops.rsi_ascendc.ngram_context_gather(
++                    req_states.all_token_ids.gpu,
++                    input_batch.idx_mapping,
++                    starts,
++                    self.ngram_context_offsets,
++                    context,
++                    num_reqs,
++                    num_reqs_padded,
++                    int(self.ngram_eos_token_id),
++                    False,
++                )
++                return context
+         if input_batch.pcp is None or getattr(input_batch, "is_dummy", False):
+             return super()._prepare_ngram_context(input_batch, req_states)
+         num_reqs = input_batch.num_reqs
+         context = self.ngram_context[: input_batch.num_reqs_after_padding]
+         context.fill_(self.ngram_eos_token_id)
+         if num_reqs:
+-            # Each local segment starts at its own position in the request.
+             starts = input_batch.seq_lens[:num_reqs] - input_batch.query_start_loc[: num_reqs + 1].diff()
+             indices = starts.long().unsqueeze(1) + self.ngram_context_offsets
+             requests = input_batch.idx_mapping[:num_reqs].long().unsqueeze(1)
+--- a/vllm-ascend/vllm_ascend/models/qwen4_exp/qsa.py
++++ b/vllm-ascend/vllm_ascend/models/qwen4_exp/qsa.py
+@@ -1,3 +1,4 @@
++import os
+ # Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
+ #
+ # Licensed under the Apache License, Version 2.0 (the "License");
+@@ -365,6 +366,19 @@
+
+ class AscendQSAIndexer(upstream_indexer.QSAIndexer):
+     """QSA indexer using NPU-compatible cache, RoPE and top-k operators."""
++
++    def __init__(self, *args, **kwargs) -> None:
++        super().__init__(*args, **kwargs)
++        import os as _os
++        _pref = str(kwargs.get("prefix", getattr(self, "prefix", ""))).lower()
++        _env_k = "RSI_W7_MTP_QSA_TOKEN_TOPK" if "mtp" in _pref else "RSI_W7_QSA_TOKEN_TOPK"
++        _ovr = int(_os.environ.get(_env_k, "0") or "0")
++        if _ovr > 0 and _ovr != self.token_topk and (_ovr % self.compress_ratio == 0):
++            logger.info(
++                "[Wave 7.6] Override AscendQSAIndexer token_topk: %d -> %d (prefix=%s)",
++                self.token_topk, _ovr, _pref,
++            )
++            self.token_topk = _ovr
+
+     @property
+     def output_width(self) -> int:
+@@ -1401,7 +1415,14 @@
+             )
+             gated = flat_output
+         else:
+-            gated = flat_output * torch.sigmoid(gate.view(rows, -1))
++            if (
++                os.environ.get("RSI_QSA_ASCENDC_SIGMOID_MUL", "0") == "1"
++                and hasattr(torch.ops, "rsi_ascendc")
++                and hasattr(torch.ops.rsi_ascendc, "qsa_gate_sigmoid_mul")
++            ):
++                gated = torch.ops.rsi_ascendc.qsa_gate_sigmoid_mul(flat_output, gate.view(rows, -1))
++            else:
++                gated = flat_output * torch.sigmoid(gate.view(rows, -1))
+         result, _ = self.o_proj(gated)
+         return result
+
+--- a/vllm-ascend/vllm_ascend/ops/fused_moe/fused_moe.py
++++ b/vllm-ascend/vllm_ascend/ops/fused_moe/fused_moe.py
+@@ -289,6 +289,16 @@
+         # Extract outputs from result
+         shared_output, fused_output = _unpack(result)
+
++        _w7_defer_sh = self._w7_defer_shared_add_active()
++        if _w7_defer_sh:
++            if og_hidden_dim_pre_xform is not None:
++                fused_output = fused_output[..., :og_hidden_dim_pre_xform]
++            shared_output, fused_output = self._maybe_apply_routed_scale_to_output(shared_output, fused_output)
++            if og_hidden_dim_post_xform is not None and og_hidden_dim_post_xform > 0:
++                fused_output = fused_output[..., :og_hidden_dim_post_xform]
++                shared_output = shared_output[..., :og_hidden_dim_post_xform]
++            return fused_output, shared_output
++
+         if self._megamoe_shared_expert_fused or self._shared_gate_add_enabled:
+             # The selected kernel already combined the shared contribution
+             # into fused_output, and forward_impl returned shared_out=None.
+@@ -511,7 +521,7 @@
+         # Do not branch on output_is_reduced: it can describe the tracing
+         # batch rather than the batch replaying this graph. Early reduction
+         # and sequence parallelism are static properties of the layer.
+-        if not self.moe_config.is_sequence_parallel and not self._should_reduce_routed_before_combine():
++        if not self.moe_config.is_sequence_parallel and not self._should_reduce_routed_before_combine() and not getattr(self, '_w5_skip_final_ar', False):
+             states = torch.ops.vllm.maybe_all_reduce_tensor_model_parallel(states, self.layer_name)
+         if trunc_size is not None and trunc_size > 0:
+             return states[..., :trunc_size]
+@@ -660,6 +670,21 @@
+         )
+         return router_logits, shared_input_ready, router_output_ready, submitted_gate_up
+
++    def _w7_defer_shared_add_active(self) -> bool:
++        return bool(
++            getattr(self, "_w7_defer_shared_add", False)
++            and getattr(self, "_w5_skip_final_ar", False)
++            and getattr(self, "_rsi_merged_se_w_nz", None) is not None
++            and self.ascend_shared_experts is not None
++            and not getattr(self.ascend_shared_experts, "multistream_overlap", False)
++            and not self._megamoe_shared_expert_fused
++            and self.ascend_shared_experts.parallel_mode() is SharedExpertParallelMode.TENSOR_PARALLEL
++            and getattr(self, "routed_output_transform", None) is None
++            and getattr(self, "zero_expert", None) is None
++            and not self.moe_config.is_sequence_parallel
++            and not self._should_reduce_routed_before_combine()
++        )
++
+     def _forward_impl(
+         self,
+         hidden_states: torch.Tensor,
+@@ -678,6 +703,36 @@
+                     input_ids=input_ids,
+                 )
+             multistream_overlap = getattr(self.ascend_shared_experts, "multistream_overlap", False)
++            _rsi_mw = getattr(self, "_rsi_merged_se_w_nz", None)
++            if (
++                _rsi_mw is not None
++                and not multistream_overlap
++                and not self._megamoe_shared_expert_fused
++                and shared_hidden_states is hidden_states
++                and hidden_states.dtype == torch.bfloat16
++                and self.ascend_shared_experts.parallel_mode() is SharedExpertParallelMode.TENSOR_PARALLEL
++                and hasattr(torch.ops, "rsi_ascendc")
++                and hasattr(torch.ops.rsi_ascendc, "se_swiglu_gate_split")
++            ):
++                _inter_d = int(self._rsi_merged_se_inter)
++                _r_dim = int(self._rsi_merged_se_rdim)
++                _g_col = int(self._rsi_merged_se_gcol)
++                _mg = torch.nn.functional.linear(hidden_states, _rsi_mw)
++                _ga_out, _rt_out = torch.ops.rsi_ascendc.se_swiglu_gate_split(_mg, _inter_d, _r_dim, _g_col)
++                if _r_dim > 0:
++                    router_logits = _rt_out
++                elif self.is_internal_router:
++                    router_logits = self._compute_router_logits(hidden_states, router_logits)
++                shared_out, _ = self.ascend_shared_experts.layer.down_proj(_ga_out)
++                routed_out, _ = self.routed_experts.forward_impl(
++                    hidden_states=hidden_states,
++                    router_logits=router_logits,
++                    input_ids=input_ids,
++                )
++                # Dynamo/ACLGraph-safe: zero print/logger inside compiled forward!
++                if self._shared_gate_add_enabled and not self._w7_defer_shared_add_active():
++                    return None, shared_out + routed_out
++                return shared_out, routed_out
+             if multistream_overlap:
+                 torch.npu.super_kernel_scope_begin(None)
+             shared_input_is_gathered = self._can_overlap_sp_shared_with(self.routed_input_transform)
+--- a/vllm-ascend/vllm_ascend/ops/register_custom_ops.py
++++ b/vllm-ascend/vllm_ascend/ops/register_custom_ops.py
+@@ -161,11 +161,15 @@
+     } or (comm == MoECommType.ALLGATHER and is_sequence_parallel)
+
+
++_W7_MOE_P2P_SMALL_AR_LOGGED = False
++
++
+ def _maybe_all_reduce_tensor_model_parallel_impl(
+     states: torch.Tensor,
+     layer_name: str,
+ ) -> torch.Tensor:
+     """Reduce routed/final output only if dispatch has not already reduced it."""
++    global _W7_MOE_P2P_SMALL_AR_LOGGED
+     if _routed_output_is_reduced(layer_name):
+         return states
+     runner = get_forward_context().no_compile_layers[layer_name]
+@@ -174,6 +178,27 @@
+         # Re-evaluate this inside the runtime op, rather than specializing a
+         # tracing-batch reduction flag into the outer graph.
+         return states
++    import os as _os
++    if (
++        _os.environ.get("RSI_W7_MOE_P2P_SMALL_AR", "0") == "1"
++        and states.device.type == "npu"
++        and states.dtype == torch.bfloat16
++        and states.ndim == 2
++        and 0 < int(states.shape[0]) <= 16
++        and (int(states.numel()) % 16) == 0
++        and hasattr(torch.ops, "rsi_ascendc")
++        and hasattr(torch.ops.rsi_ascendc, "p2p_hccs_allreduce_small_bf16")
++    ):
++        from vllm_ascend.patch.worker.patch_rsi_p2p_hccs import is_p2p_hccs_ready
++        if is_p2p_hccs_ready(4):
++            if not _W7_MOE_P2P_SMALL_AR_LOGGED:
++                _W7_MOE_P2P_SMALL_AR_LOGGED = True
++                import logging as _logging
++                _logging.getLogger("register_custom_ops").info(
++                    "[Wave 7.3] HIT Direct-HCCS P2P Small AllReduce in maybe_all_reduce_tensor_model_parallel! layer=%s shape=%s",
++                    layer_name, tuple(states.shape),
++                )
++            return torch.ops.rsi_ascendc.p2p_hccs_allreduce_small_bf16(states, 0)
+     return tensor_model_parallel_all_reduce(states)
+
+
+--- a/vllm-ascend/vllm_ascend/ops/triton/qwen4_exp/moe_gate_add.py
++++ b/vllm-ascend/vllm_ascend/ops/triton/qwen4_exp/moe_gate_add.py
+@@ -70,6 +70,17 @@
+         raise ValueError("Shared-expert inputs must have matching dtypes and devices")
+     if shared.stride(1) != 1 or routed.stride(1) != 1:
+         raise ValueError("Shared-expert activation features must be contiguous")
++    import os as _os
++    if (
++        _os.environ.get("RSI_ASCENDC_FAST_TRITON", "0") == "1"
++        and shared.dtype == torch.bfloat16
++        and shared.device.type == "npu"
++        and shared.shape[0] >= 1
++        and shared.shape[1] % 16 == 0
++        and hasattr(torch.ops, "rsi_ascendc")
++        and hasattr(torch.ops.rsi_ascendc, "shared_expert_gate_add")
++    ):
++        return torch.ops.rsi_ascendc.shared_expert_gate_add(shared, gate, routed)
+     output = torch.empty(shared.shape, dtype=shared.dtype, device=shared.device)
+     rows, width = shared.shape
+     if rows and width:
+--- a/vllm-ascend/vllm_ascend/ops/triton/qwen4_exp/prepare_qsa_visible_lengths_triton.py
++++ b/vllm-ascend/vllm_ascend/ops/triton/qwen4_exp/prepare_qsa_visible_lengths_triton.py
+@@ -93,6 +93,24 @@
+         raise ValueError("QSA prepared length buffers are too small")
+     if query_start_loc.shape[0] < requests + 1 or cu_seqlens_q.shape[0] < requests + 1:
+         raise ValueError("QSA prepared query-boundary buffers are too small")
++    import os as _os
++    if (
++        _os.environ.get("RSI_W5_ASCENDC_QSA_LEN", "1") == "1"
++        and lengths.device.type == "npu"
++        and hasattr(torch.ops, "rsi_ascendc")
++        and hasattr(torch.ops.rsi_ascendc, "prepare_qsa_lengths_out")
++    ):
++        torch.ops.rsi_ascendc.prepare_qsa_lengths_out(
++            lengths,
++            query_start_loc,
++            compressed_lengths,
++            residual_lengths,
++            cu_seqlens_q,
++            int(requests),
++            int(rows),
++            int(compress_ratio),
++        )
++        return
+     block = 128
+     _prepare_qsa_lengths_kernel[(triton.cdiv(requests + 1, block),)](
+         lengths,
+--- a/vllm-ascend/vllm_ascend/ops/triton/spec_decode/resample.py
++++ b/vllm-ascend/vllm_ascend/ops/triton/spec_decode/resample.py
+@@ -446,6 +446,24 @@
+         has_auto_blockify_blacklist_op=True,
+     )
+
++    if (
++        globals().get("_W4_ALL_GREEDY", False)
++        and num_blocks <= 1024
++        and sampled.dtype == torch.int32
++        and num_sampled.dtype == torch.int32
++        and hasattr(torch.ops, "rsi_ascendc")
++        and hasattr(torch.ops.rsi_ascendc, "greedy_finalize")
++    ):
++        torch.ops.rsi_ascendc.greedy_finalize(
++            sampled,
++            num_sampled,
++            local_argmax,
++            local_max,
++            num_sampled,
++            cu_num_logits,
++            int(num_blocks),
++        )
++        return
+     _categorical_finalize_kernel[(num_reqs,)](
+         sampled,
+         sampled.stride(0),
+--- a/vllm-ascend/vllm_ascend/quantization/methods/w4a8/w4a8.py
++++ b/vllm-ascend/vllm_ascend/quantization/methods/w4a8/w4a8.py
+@@ -222,14 +222,19 @@
+         shared_experts_input: torch.Tensor | None,
+     ) -> torch.Tensor:
+         moe_comm_method = _EXTRA_CTX.moe_comm_method
+-        return moe_comm_method.fused_experts(
++        _rsi_td = getattr(moe_comm_method, "token_dispatcher", None)
++        _rsi_orig_nel = getattr(_rsi_td, "num_experts_local", None) if getattr(layer, "_rsi_sp_local_moe_ready", False) else None
++        if _rsi_orig_nel is not None:
++            _rsi_td.num_experts_local = int(layer._rsi_sp_local_num_experts)
++        try:
++            return moe_comm_method.fused_experts(
+             fused_experts_input=build_fused_experts_input(
+                 hidden_states=x,
+                 topk_weights=topk_weights,
+                 topk_ids=topk_ids,
+                 layer=layer,
+                 quant_type=self.quant_type,
+-                expert_map=layer.ascend_expert_map,
++                expert_map=None if getattr(layer, '_rsi_sp_local_moe_ready', False) else layer.ascend_expert_map,
+                 global_redundant_expert_num=layer.global_redundant_expert_num,
+                 mc2_mask=layer.ascend_mc2_mask,
+                 apply_router_weight_on_input=layer.apply_router_weight_on_input,
+@@ -239,6 +244,9 @@
+             ),
+             quant_method=self,
+         )
++        finally:
++            if _rsi_orig_nel is not None:
++                _rsi_td.num_experts_local = _rsi_orig_nel
+
+     @staticmethod
+     def get_eplb_weight_views(layer: torch.nn.Module) -> list:
+@@ -317,6 +325,34 @@
+             self.process_weights_after_loading_compressed_tensors(layer)
+         else:
+             self.process_weights_after_loading_modelslim(layer)
++        import os as _rsi_os
++        if _rsi_os.environ.get("RSI_PREFILL_SP_LOCAL_MOE", "0") == "1":
++            try:
++                _vcfg = get_current_vllm_config()
++                _kcfg = getattr(_vcfg, "kv_transfer_config", None)
++                _is_pure_p = bool(_kcfg is not None and getattr(_kcfg, "is_kv_producer", False) and not getattr(_kcfg, "is_kv_consumer", False))
++                _pfx = str(getattr(layer, "prefix", "") or "").lower()
++                from vllm.distributed import get_ep_group as _get_ep_group
++                _ep_grp = _get_ep_group()
++                _ep_ws = int(_ep_grp.world_size)
++                if _is_pure_p and _ep_ws > 1 and "mtp" not in _pfx and hasattr(layer, "w13_weight") and int(layer.w13_weight.shape[0]) == 64:
++                    _names = ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale", "w13_scale_bias", "w2_scale_bias")
++                    for _tn in _names:
++                        _t = getattr(layer, _tn, None)
++                        if _t is None:
++                            continue
++                        _tc = _t.data.contiguous()
++                        _glist = [torch.empty_like(_tc) for _ in range(_ep_ws)]
++                        torch.distributed.all_gather(_glist, _tc, group=_ep_grp.device_group)
++                        _cat = torch.cat(_glist, dim=0).contiguous()
++                        del _glist, _tc
++                        _t.data = _cat
++                    layer._rsi_sp_local_num_experts = int(layer.w13_weight.shape[0])
++                    layer._rsi_sp_local_moe_ready = True
++                    if getattr(layer, "prefix", "").endswith(".layers.0.mlp.experts"):
++                        print(f"[RSI_PREFILL_SP_LOCAL_MOE] ARMED! Replicated all {layer._rsi_sp_local_num_experts} W4A8 experts onto every P rank (0 MoE PreAG/RS comm!)", flush=True)
++            except Exception as _e:
++                print(f"[RSI_PREFILL_SP_LOCAL_MOE] Replication failed: {_e}", flush=True)
+         # The W4A8 MoE kernels require NZ, including in batch-invariant mode.
+         # Keep this operator requirement local; other weights retain their policy.
+         layer.w13_weight.data = torch_npu.npu_format_cast(layer.w13_weight.data, ACL_FORMAT_FRACTAL_NZ)
+--- a/vllm-ascend/vllm_ascend/worker/encoder_acl_graph.py
++++ b/vllm-ascend/vllm_ascend/worker/encoder_acl_graph.py
+@@ -16,6 +16,7 @@
+ """NPU-specific encoder ACL graph: params, runtime context, FIA replay updates, and manager."""
+
+ from __future__ import annotations
++import os
+
+ import inspect
+ from collections.abc import Hashable
+@@ -261,6 +262,32 @@
+         return
+
+     actual_seq_lengths_cache: dict[tuple[int, int], tuple[list[int], list[int]]] = {}
++    _skip_unchanged = os.environ.get("RSI_VIT_SKIP_UNCHANGED_UPDATE", "0") == "1"
++    if _skip_unchanged and attn_blocks:
++        # Compute unique shape_key actual_seq_lengths once on CPU (~5us) and check cache!
++        _sig = []
++        for _packed in attn_blocks:
++            _nq = _packed[0].shape[0]
++            _nk = _packed[1].shape[0]
++            _sk = (_nq, _nk)
++            _asl = actual_seq_lengths_cache.get(_sk)
++            if _asl is None:
++                _asl = maybe_compute_actual_seq_lengths(cu_seqlens_cpu, _nq, _nk, cudagraph_mm_encoder=True)
++                actual_seq_lengths_cache[_sk] = _asl
++            _sig.append((_sk, tuple(_asl[0]), tuple(_asl[1])))
++        _sig_t = tuple(_sig)
++        _last_map = getattr(params, "_rsi_last_fia_sig", None)
++        if _last_map is None:
++            _last_map = {}
++            params._rsi_last_fia_sig = _last_map
++        if _last_map.get(graph_key) == _sig_t:
++            # All 27 FIA graph task nodes already hold exact identical actual_seq_lengths!
++            # Just record the 27 ExternalEvents on update_stream (~15us vs 2.4ms!).
++            with torch.npu.stream(update_stream):
++                for event in events:
++                    event.record(update_stream)
++            return
++        _last_map[graph_key] = _sig_t
+     with torch.npu.stream(update_stream):
+         for handle, event, packed in zip(handles, events, attn_blocks):
+             (
+@@ -462,7 +489,51 @@
+                 padding_logic(buf, src)
+
+         cu_seqlens = graph_meta.input_buffers.get("cu_seqlens")
+-        cu_seqlens_cpu = None if cu_seqlens is None else cu_seqlens.cpu()
++        cu_seqlens_cpu = None
++        if cu_seqlens is not None:
++            if os.environ.get("RSI_VIT_NO_CU_SEQLENS_SYNC", "0") == "1":
++                try:
++                    _gthw = None
++                    if hasattr(self.model, "_get_grid_thw_by_modality"):
++                        _gthw = self.model._get_grid_thw_by_modality(mm_kwargs)
++                    elif isinstance(mm_kwargs, dict):
++                        _gthw = mm_kwargs.get("image_grid_thw")
++                    if _gthw is not None:
++                        _gl = _gthw if isinstance(_gthw, (list, tuple)) else (_gthw.tolist() if hasattr(_gthw, "tolist") and (not torch.is_tensor(_gthw) or _gthw.device.type == "cpu") else None)
++                        if _gl:
++                            _lens = [0]
++                            _acc = 0
++                            for _g in _gl:
++                                _acc += int(_g[0]) * int(_g[1]) * int(_g[2])
++                                _lens.append(_acc)
++                            if len(_lens) == int(cu_seqlens.shape[0]):
++                                cu_seqlens_cpu = torch.tensor(_lens, dtype=cu_seqlens.dtype, device="cpu")
++                            elif len(_lens) < int(cu_seqlens.shape[0]):
++                                _lens.extend([int(token_budget)] * (int(cu_seqlens.shape[0]) - len(_lens)))
++                                cu_seqlens_cpu = torch.tensor(_lens, dtype=cu_seqlens.dtype, device="cpu")
++                            elif len(_lens) > int(cu_seqlens.shape[0]):
++                                # DP ViT: _gthw holds all global images; select this TP rank's owned subset!
++                                from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
++                                from vllm.model_executor.models.vision import get_load_balance_assignment
++                                _tp_sz = get_tensor_model_parallel_world_size()
++                                _tp_rk = get_tensor_model_parallel_rank()
++                                if _tp_sz > 1:
++                                    _img_toks = [int(_g[0]) * int(_g[1]) * int(_g[2]) for _g in _gl]
++                                    _asgn = get_load_balance_assignment(_img_toks, _tp_sz)
++                                    _own = _asgn[0][_tp_rk] if isinstance(_asgn, tuple) else _asgn[_tp_rk]
++                                    _ll = [0]
++                                    _la = 0
++                                    for _idx in _own:
++                                        _la += _img_toks[int(_idx)]
++                                        _ll.append(_la)
++                                    if len(_ll) <= int(cu_seqlens.shape[0]):
++                                        if len(_ll) < int(cu_seqlens.shape[0]):
++                                            _ll.extend([int(token_budget)] * (int(cu_seqlens.shape[0]) - len(_ll)))
++                                        cu_seqlens_cpu = torch.tensor(_ll, dtype=cu_seqlens.dtype, device="cpu")
++                except Exception:
++                    cu_seqlens_cpu = None
++            if cu_seqlens_cpu is None:
++                cu_seqlens_cpu = cu_seqlens.cpu()
+
+         update_stream = self.update_stream
+         if update_stream is None:
+--- a/vllm-ascend/vllm_ascend/worker/v2/block_table.py
++++ b/vllm-ascend/vllm_ascend/worker/v2/block_table.py
+@@ -107,6 +107,27 @@
+         if num_groups == 0:
+             return slot_mappings[:, :num_tokens_padded]
+         slot_mapping_enabled = self.slot_mapping_enabled
++        import os as _os
++        if (
++            self.cp_size == 1
++            and _os.environ.get("RSI_W5_ASCENDC_SLOT_MAP", "1") == "1"
++            and hasattr(torch.ops, "rsi_ascendc")
++            and hasattr(torch.ops.rsi_ascendc, "compute_slot_mappings_out")
++        ):
++            torch.ops.rsi_ascendc.compute_slot_mappings_out(
++                idx_mapping,
++                query_start_loc,
++                positions,
++                self.block_table_ptrs,
++                self.block_table_strides,
++                self.block_sizes_tensor,
++                slot_mappings,
++                slot_mapping_enabled,
++                int(slot_mappings.shape[1]),
++                int(PAD_SLOT_ID),
++                True,
++            )
++            return slot_mappings[:, :num_tokens_padded]
+         _compute_slot_mappings_kernel[(num_groups, num_reqs + 1)](
+             slot_mappings.shape[1],
+             idx_mapping,
+--- a/vllm-ascend/vllm_ascend/worker/v2/model_runner.py
++++ b/vllm-ascend/vllm_ascend/worker/v2/model_runner.py
+@@ -1,3 +1,4 @@
++import os
+ # Adapt from https://github.com/vllm-project/vllm/blob/main/vllm/v1/worker/gpu/model_runner.py
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+@@ -1162,20 +1163,12 @@
+             query_start_loc = self.input_buffers.query_start_loc
+             async_copy_to_gpu(query_start_loc_np, out=query_start_loc)
+
+-        if draft_tokens:
+-            expanded_idx_mapping, expanded_local_pos = expand_idx_mapping(
+-                idx_mapping, total_num_logits, cu_num_logits, self.decode_query_len
+-            )
+-
+         query_start_loc_np = query_start_loc_np[: num_reqs_padded + 1]
+         query_start_loc = query_start_loc[: num_reqs_padded + 1]
+         self.eplb.set_batch_phase(batch_req_state.has_prefill)
+
+-        # Graph dispatch may classify a PD prompt-tail step as decode, but
+-        # its input still comes from all_token_ids rather than sampled tokens.
+-        # Keep input preparation tied to the actual prefill progress so the
+-        # prompt tail and MTP lookahead are populated even on a decode graph.
+-        if np.any(batch_req_state.num_computed_prefill_tokens_np < batch_req_state.prefill_len_np):
++        _needs_prefill_inp = bool(np.any(batch_req_state.num_computed_prefill_tokens_np < batch_req_state.prefill_len_np))
++        if _needs_prefill_inp:
+             prepare_prefill_inputs(
+                 self.input_buffers.input_ids,
+                 self.req_states.next_prefill_tokens,
+@@ -1186,39 +1179,86 @@
+                 self.req_states.num_computed_tokens.gpu,
+             )
+
+-        # Prepare positions and seq_lens.
+-        prepare_pos_seq_lens(
+-            idx_mapping,
+-            query_start_loc,
+-            self.req_states.num_computed_tokens.gpu,
+-            self.input_buffers.positions,
+-            self.input_buffers.seq_lens,
+-        )
+-        seq_lens = self.input_buffers.seq_lens[:num_reqs_padded]
+-        if adaptive_verification_active and self.use_fia:
+-            self.input_buffers.seq_lens_np[:num_reqs] = seq_lens[:num_reqs].cpu().numpy()
+-
+-        # Pad for full CUDA graph mode.
+-        self.input_buffers.seq_lens_np[num_reqs:] = 0
+-
+-        dcp_local_seq_lens = None
+-        # Main computes DCP lengths in the inherited execute_model after PCP
+-        # partitioning (vLLM #55212).
+-
+-        # Some input token ids are directly read from the last sampled tokens
+-        # and draft tokens. Also, get the logits indices to sample tokens from.
+-        logits_indices = combine_sampled_and_draft_tokens(
+-            self.input_buffers.input_ids,
+-            idx_mapping,
+-            self.req_states.last_sampled_tokens,
+-            query_start_loc,
+-            seq_lens,
+-            self.req_states.prefill_len.gpu,
+-            self.req_states.draft_tokens,
+-            cu_num_logits,
+-            total_num_logits,
+-            self.model_state.num_new_sampled_tokens_per_step,
+-        )
++        _w6_used_fused_pre = False
++        import os as _os_w6
++        if (
++            _os_w6.environ.get("RSI_W6_FUSED_DISPATCH", "0") == "1"
++            and not adaptive_verification_active
++            and num_reqs <= 64
++            and num_tokens_after_padding <= 512
++            and total_num_logits <= 512
++            and self.input_buffers.seq_lens.shape[0] <= 128
++            and self.input_buffers.positions.dtype == torch.int64
++            and self.req_states.last_sampled_tokens.dtype == torch.int64
++            and self.req_states.draft_tokens.dtype == torch.int64
++            and hasattr(torch.ops, "rsi_ascendc")
++            and hasattr(torch.ops.rsi_ascendc, "decode_pre_step_fused_out")
++        ):
++            logits_indices = torch.empty(total_num_logits, dtype=torch.int64, device=self.device)
++            if draft_tokens:
++                expanded_idx_mapping = idx_mapping.new_empty(total_num_logits)
++                expanded_local_pos = torch.empty(total_num_logits, dtype=torch.int32, device=self.device)
++            _w6_pad_mask = self.input_buffers.is_padding[:num_tokens_after_padding]
++            torch.ops.rsi_ascendc.decode_pre_step_fused_out(
++                idx_mapping,
++                query_start_loc,
++                self.req_states.num_computed_tokens.gpu,
++                self.req_states.last_sampled_tokens,
++                self.req_states.prefill_len.gpu,
++                self.req_states.draft_tokens,
++                cu_num_logits,
++                self.input_buffers.input_ids,
++                self.input_buffers.positions,
++                self.input_buffers.seq_lens,
++                logits_indices,
++                expanded_idx_mapping,
++                expanded_local_pos,
++                _w6_pad_mask,
++                int(num_tokens),
++                int(num_tokens_after_padding),
++                int(total_num_logits),
++                int(self.model_state.num_new_sampled_tokens_per_step),
++                bool(draft_tokens),
++            )
++            seq_lens = self.input_buffers.seq_lens[:num_reqs_padded]
++            self.input_buffers.seq_lens_np[num_reqs:] = 0
++            dcp_local_seq_lens = None
++            _w6_used_fused_pre = True
++            if not getattr(self, "_w6_logged_pre", False):
++                self._w6_logged_pre = True
++                logger.info(
++                    "[W6 Dispatch] HIT 7-in-1 AscendC decode_pre_step_fused_out! reqs=%d toks=%d/%d logits=%d drafts=%s",
++                    num_reqs, num_tokens, num_tokens_after_padding, total_num_logits, bool(draft_tokens),
++                )
++        else:
++            if draft_tokens:
++                expanded_idx_mapping, expanded_local_pos = expand_idx_mapping(
++                    idx_mapping, total_num_logits, cu_num_logits, self.decode_query_len
++                )
++            prepare_pos_seq_lens(
++                idx_mapping,
++                query_start_loc,
++                self.req_states.num_computed_tokens.gpu,
++                self.input_buffers.positions,
++                self.input_buffers.seq_lens,
++            )
++            seq_lens = self.input_buffers.seq_lens[:num_reqs_padded]
++            if adaptive_verification_active and self.use_fia:
++                self.input_buffers.seq_lens_np[:num_reqs] = seq_lens[:num_reqs].cpu().numpy()
++            self.input_buffers.seq_lens_np[num_reqs:] = 0
++            dcp_local_seq_lens = None
++            logits_indices = combine_sampled_and_draft_tokens(
++                self.input_buffers.input_ids,
++                idx_mapping,
++                self.req_states.last_sampled_tokens,
++                query_start_loc,
++                seq_lens,
++                self.req_states.prefill_len.gpu,
++                self.req_states.draft_tokens,
++                cu_num_logits,
++                total_num_logits,
++                self.model_state.num_new_sampled_tokens_per_step,
++            )
+
+         # CPU upper bound on seq_lens (num_computed_tokens + num_scheduled_tokens).
+         # Added by vLLM PR #40654 to avoid GPU->CPU sync for seq_lens.
+@@ -1236,7 +1276,7 @@
+             # prompt_lens is only used in R-SWA case.
+             prompt_lens = self.req_states.prompt_len.gpu[idx_mapping]
+
+-        if num_tokens_after_padding > num_tokens:
++        if not _w6_used_fused_pre and num_tokens_after_padding > num_tokens:
+             self.input_buffers.input_ids[num_tokens:num_tokens_after_padding].zero_()
+             self.input_buffers.positions[num_tokens:num_tokens_after_padding].zero_()
+         input_batch = AscendInputBatch(
+@@ -1268,7 +1308,7 @@
+             max_seq_len_np=batch_req_state.max_seq_len_np,
+             input_ids=self.input_buffers.input_ids[:num_tokens_after_padding],
+             positions=self.input_buffers.positions[:num_tokens_after_padding],
+-            is_padding=self.prepare_padding_mask(num_tokens, num_tokens_after_padding),
++            is_padding=(_w6_pad_mask if _w6_used_fused_pre else self.prepare_padding_mask(num_tokens, num_tokens_after_padding)),
+             logits_indices=logits_indices,
+             cu_num_logits=cu_num_logits,
+             cu_num_logits_np=cu_num_logits_np,
+@@ -1809,6 +1849,9 @@
+         decode_query_lens: Mapping[int, int] | None = None,
+     ):
+         assert decode_query_lens is not None
++        if os.environ.get("RSI_W7_DECODE_QLEN1_GRAPH", "0") == "1" and 1 not in decode_query_lens:
++            decode_query_lens = {**decode_query_lens, 1: 16}
++            logger.info("[Wave 7.7B] Target ModelAclGraphManager armed qlen=1 FULL graphs: decode_query_lens=%s", decode_query_lens)
+         return ModelAclGraphManager(
+             vllm_config,
+             device,
+--- a/vllm/vllm/models/qwen4_exp/amd/model.py
++++ b/vllm/vllm/models/qwen4_exp/amd/model.py
+@@ -180,6 +180,22 @@
+         config = vllm_config.model_config.hf_text_config
+         self.n_shared_experts = int(config.shared_expert_intermediate_size > 0)
+
++    def forward(
++        self,
++        hidden_states: torch.Tensor,
++        already_sequence_parallel: bool = False,
++    ):
++        if not getattr(self.experts, "_w7_defer_shared_add", False):
++            return super().forward(
++                hidden_states, already_sequence_parallel=already_sequence_parallel
++            )
++        orig_shape = hidden_states.shape
++        hidden_2d = hidden_states.view(-1, orig_shape[-1])
++        out = self.experts(hidden_states=hidden_2d, router_logits=hidden_2d)
++        if isinstance(out, tuple):
++            return out[0].view(orig_shape), out[1].view(orig_shape)
++        return out.view(orig_shape)
++
+
+ class Qwen4ExpDecoderLayer(nn.Module):
+     def __init__(
+@@ -394,6 +410,26 @@
+             moe.n_redundant_experts = self.num_redundant_experts
+             moe.experts.update_expert_map()
+
++
++
++def _rsi_register_copy_mtp_hidden() -> None:
++    try:
++        from vllm.utils.torch_utils import direct_register_custom_op
++        if not hasattr(torch.ops.vllm, "rsi_copy_mtp_hidden"):
++            def rsi_copy_mtp_hidden(dst: torch.Tensor, src: torch.Tensor) -> None:
++                dst[:src.shape[0]].copy_(src)
++            def rsi_copy_mtp_hidden_fake(dst: torch.Tensor, src: torch.Tensor) -> None:
++                return None
++            direct_register_custom_op(
++                op_name="rsi_copy_mtp_hidden",
++                op_func=rsi_copy_mtp_hidden,
++                fake_impl=rsi_copy_mtp_hidden_fake,
++                mutates_args=["dst"],
++            )
++    except Exception:
++        pass
++
++_rsi_register_copy_mtp_hidden()
+
+ @support_torch_compile(
+     dynamic_arg_dims={
+@@ -559,6 +595,8 @@
+                 )
+                 # Deepstack is an external addition to the materialized
+                 # multi-stream state and therefore terminates delayed combine.
++                if isinstance(block_output, tuple):
++                    block_output = block_output[0] + block_output[1]
+                 hidden_states = layer.mlp_hyper_connection.combine(
+                     hidden_states, block_output, injection
+                 )
+@@ -570,6 +608,8 @@
+             # PP transports one tensor, not the delayed HC tuple. Materialize
+             # with the HC module that produced the pending injection.
+             if last_layer is not None and block_output is not None:
++                if isinstance(block_output, tuple):
++                    block_output = block_output[0] + block_output[1]
+                 hidden_states = last_layer.mlp_hyper_connection.combine(
+                     hidden_states, block_output, injection
+                 )
+@@ -605,7 +645,10 @@
+             # [T, hc_count*H] for the MTP drafter (zero extra compute:
+             # this tensor is needed by the final mixer regardless).
+             num_tokens = multi_hidden.shape[0]
+-            self._mtp_hidden_buffer[:num_tokens].copy_(multi_hidden)
++            if hasattr(torch.ops.vllm, "rsi_copy_mtp_hidden"):
++                torch.ops.vllm.rsi_copy_mtp_hidden(self._mtp_hidden_buffer, multi_hidden)
++            else:
++                self._mtp_hidden_buffer[:num_tokens].copy_(multi_hidden)
+         return sample_hidden_states
+
+     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+--- a/vllm/vllm/models/qwen4_exp/amd/ple_layer.py
++++ b/vllm/vllm/models/qwen4_exp/amd/ple_layer.py
+@@ -1,3 +1,4 @@
++import os
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """GPU-resident Qwen4Exp position-learning enhancement layers."""
+@@ -795,7 +796,10 @@
+         # the outer residual into gated_output.
+         if self.use_sequence_parallel:
+             # Only convolution needs full tokens. Add residuals on local shards.
+-            conv_input = sp_all_gather(conv_input)[: input_ids.shape[0]]
++            if os.environ.get("RSI_W7_PLE_P2P_AG", "0") == "1":
++                conv_input = torch.ops.vllm.qwen4_exp_ple_sp_ag(conv_input)[: input_ids.shape[0]]
++            else:
++                conv_input = sp_all_gather(conv_input)[: input_ids.shape[0]]
+             # Metadata may omit padding tokens or all tokens during profiling.
+             conv_output = torch.zeros_like(conv_input)
+             torch.ops.vllm.qwen4_exp_ple_short_conv(
+@@ -930,6 +934,51 @@
+ )
+
+
++
++_PLE_P2P_LOGGED = [False]
++
++
++def qwen4_exp_ple_sp_ag(x: torch.Tensor) -> torch.Tensor:
++    try:
++        from vllm.distributed import get_tp_group
++        from vllm_ascend.patch.worker.patch_rsi_p2p_hccs import is_p2p_hccs_ready
++
++        ws = int(get_tp_group().world_size)
++        slot_bytes = int(os.environ.get("RSI_P2P_HCCS_SLOT_MB", "40")) * 1024 * 1024
++        xc = x.contiguous()
++        if (
++            ws == 4
++            and xc.is_privateuseone()
++            and (xc.nbytes() % 32 == 0)
++            and xc.nbytes() * 4 <= slot_bytes
++            and is_p2p_hccs_ready(4)
++            and hasattr(torch.ops, "rsi_ascendc")
++            and hasattr(torch.ops.rsi_ascendc, "p2p_hccs_allgather_bytes")
++        ):
++            if not _PLE_P2P_LOGGED[0]:
++                _PLE_P2P_LOGGED[0] = True
++                logger.info("[ple_layer] HIT Wave 7.8 P2P HCCS p2p_hccs_allgather_bytes! local=%s", tuple(xc.shape))
++            return torch.ops.rsi_ascendc.p2p_hccs_allgather_bytes(xc)
++    except Exception:
++        pass
++    return sp_all_gather(x)
++
++
++def _ple_sp_ag_fake(x: torch.Tensor) -> torch.Tensor:
++    from vllm.distributed import get_tp_group
++
++    ws = int(get_tp_group().world_size)
++    return x.new_empty((x.shape[0] * ws, *x.shape[1:]))
++
++
++direct_register_custom_op(
++    op_name="qwen4_exp_ple_sp_ag",
++    op_func=qwen4_exp_ple_sp_ag,
++    mutates_args=[],
++    fake_impl=_ple_sp_ag_fake,
++)
++
++
+ direct_register_custom_op(
+     op_name="qwen4_exp_ple_short_conv",
+     op_func=qwen4_exp_ple_short_conv,
+--- a/vllm/vllm/v1/attention/ops/metadata.py
++++ b/vllm/vllm/v1/attention/ops/metadata.py
+@@ -40,10 +40,24 @@
+     Reads only the device `query_start_loc`, so it is safe to record in a
+     CUDA graph. Tokens at or past `num_mapped_tokens` are mapped to 0.
+     """
++    num_reqs = query_start_loc.shape[0] - 1
++    if (
++        num_tokens > 0
++        and 0 < num_reqs <= 256
++        and out.dtype == torch.int32
++        and out.is_contiguous()
++        and query_start_loc.dtype == torch.int32
++        and hasattr(torch.ops, "rsi_ascendc")
++        and hasattr(torch.ops.rsi_ascendc, "token_req_mapping_out")
++    ):
++        torch.ops.rsi_ascendc.token_req_mapping_out(
++            query_start_loc, out, int(num_mapped_tokens), int(num_tokens)
++        )
++        return out[:num_tokens]
+     _token_request_mapping_kernel[((num_tokens + 255) // 256,)](
+         query_start_loc,
+         out,
+-        query_start_loc.shape[0] - 1,
++        num_reqs,
+         num_mapped_tokens,
+         num_tokens,
+         num_warps=4,
+--- a/vllm/vllm/v1/engine/core.py
++++ b/vllm/vllm/v1/engine/core.py
+@@ -1800,6 +1800,12 @@
+     @fault_tolerant_wrapper
+     def run_busy_loop(self):
+         """Core busy loop of the EngineCore."""
++        if os.environ.get("RSI_W7_PIN_D_CORE", "0") == "1":
++            try:
++                os.sched_setaffinity(0, {48, 49, 72, 73, 96, 97, 120, 121})
++                logger.info("[Wave 7.10] Pinned Decode EngineCore pid=%d -> CPUs {48,49,72,73,96,97,120,121}", os.getpid())
++            except Exception:
++                pass
+         while self._handle_shutdown():
+             # 1) Poll the input queue until there is work to do.
+             self._process_input_queue()
+@@ -1882,7 +1888,7 @@
+         # (e.g. WAITING_FOR_REMOTE_KVS or delayed KV connector frees), yield
+         # the GIL briefly to allow background transfer threads to make progress.
+         if not model_executed and self.scheduler.has_requests():
+-            time.sleep(0.001)
++            time.sleep(0.00005 if os.environ.get("RSI_D_FAST_POLL", "0") == "1" else 0.001)
+
+         return model_executed
+
+--- a/vllm/vllm/v1/worker/gpu/mm/rope.py
++++ b/vllm/vllm/v1/worker/gpu/mm/rope.py
+@@ -69,16 +69,28 @@
+         prompt whose multimodal inputs never reached this instance. It is only
+         applied when `mm_features` is empty.
+         """
++        import os as _os
++        if (
++            _os.environ.get("RSI_D_FAST_MROPE_INIT", "0") == "1"
++            and position_delta is not None
++            and not mm_features
++        ):
++            # D-side pure consumer fast path: tokens before the tail arrive as KV and are
++            # never read; only stage the last 8 positions + exact delta (24 ints vs 42,513 ints!).
++            import numpy as _np
++            plen = len(prefill_token_ids)
++            self.prefill_delta.np[req_idx] = int(position_delta)
++            start_col = max(0, plen - 8)
++            if plen > start_col:
++                tail = _np.maximum(0, _np.arange(start_col, plen, dtype=_np.int32) + int(position_delta))
++                for i in range(self.num_dims):
++                    self.prefill_positions.stage_write(self.num_dims * req_idx + i, start_col, tail)
++            return
+         mrope_model = cast(SupportsMRoPE, model)
+         prefill_positions, delta = mrope_model.get_mrope_input_positions(
+             prefill_token_ids, mm_features
+         )
+         if position_delta is not None and not mm_features:
+-            # Past the last media item, text positions advance by one per token
+-            # from `index + delta`, so shifting the text-only positions gives
+-            # the positions prefill computed for every token this instance
+-            # will compute. Tokens before it arrive as KV and are never read;
+-            # clamp so none index below 0.
+             prefill_positions = (prefill_positions + position_delta).clamp_(min=0)
+             delta = position_delta
+         self.prefill_delta.np[req_idx] = delta
+@@ -122,6 +134,19 @@
+     ) -> None:
+         """Prepare M-RoPE positions from global token indices in batch order."""
+         num_reqs = idx_mapping.shape[0]
++        if num_reqs > 0 and hasattr(torch.ops, "rsi_ascendc") and hasattr(torch.ops.rsi_ascendc, "prepare_rope_positions"):
++            torch.ops.rsi_ascendc.prepare_rope_positions(
++                self.positions,
++                self.prefill_positions.gpu,
++                self.prefill_delta.gpu,
++                idx_mapping,
++                query_start_loc,
++                prefill_lens,
++                input_positions,
++                int(self.num_dims),
++                int(self.max_model_len),
++            )
++            return
+         _prepare_rope_positions_kernel[(num_reqs,)](
+             self.positions,
+             self.positions.stride(0),
+--- a/vllm/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/vllm/v1/worker/gpu/model_runner.py
+@@ -1,3 +1,4 @@
++import os
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """NOTE: Coding style guide for this file:
+@@ -827,8 +828,10 @@
+             self.vllm_config,
+             self.device,
+             cudagraph_mode,
+-            decode_query_lens=self.vllm_config.get_decode_cudagraph_query_lens(
+-                self.decode_query_len
++            decode_query_lens=(
++                {**self.vllm_config.get_decode_cudagraph_query_lens(self.decode_query_len), 1: 16}
++                if os.environ.get("RSI_W7_DECODE_QLEN1_GRAPH", "0") == "1" and self.decode_query_len > 1
++                else self.vllm_config.get_decode_cudagraph_query_lens(self.decode_query_len)
+             ),
+             lora_capture_cases=self.lora_capture_cases,
+             varlen_decode=self.adaptive_verification is not None,
+@@ -1736,6 +1739,159 @@
+         )
+         return block_tables, slot_mappings
+
++    def _try_w7_target_p2p_greedy_sample(
++        self,
++        sample_hidden_states: torch.Tensor,
++        input_batch: InputBatch,
++        grammar_output: GrammarOutput | None,
++    ) -> SamplerOutput | None:
++        import os as _os
++        if (
++            _os.environ.get("RSI_W7_TARGET_P2P_GREEDY", "0") != "1"
++            or self.masked_token_ids is not None
++            or grammar_output is not None
++            or input_batch.num_reqs <= 0
++            or input_batch.num_reqs > 256
++            or self.sampler is None
++            or self.sampler.compute_nans
++            or self.sampler.return_sampling_mask
++            or self.sampler.trace_replay_state is not None
++            or sample_hidden_states.ndim != 2
++            or not (0 < int(sample_hidden_states.shape[0]) <= 256)
++            or sample_hidden_states.device.type != "npu"
++        ):
++            return None
++        idx_np = input_batch.idx_mapping_np
++        if (
++            self.sampler.get_logprobs_dims(idx_np) is not None
++            or bool(np.any(self.sampler.needs_logits_processing[idx_np]))
++            or not bool(np.all(self.sampler.sampling_states.temperature.np[idx_np] == 0.0))
++        ):
++            return None
++        use_spec = input_batch.num_draft_tokens > 0 and self.rejection_sampler is not None
++        if use_spec:
++            rs = self.rejection_sampler
++            assert rs is not None
++            if (
++                rs.watermark_key is not None
++                or rs.synthetic_conditional_rates is not None
++                or rs.fly_window_size != 0
++                or rs.enable_adaptive_verification
++                or input_batch.num_reqs * (rs.num_speculative_steps + 1) > 4096
++                or not hasattr(torch.ops, "rsi_ascendc")
++                or not hasattr(torch.ops.rsi_ascendc, "greedy_verify_from_argmax_out")
++            ):
++                return None
++        _lm = getattr(self.model, "language_model", self.model)
++        _lm_head = getattr(_lm, "lm_head", None)
++        _lp = getattr(_lm, "logits_processor", None)
++        if (
++            _lm_head is None
++            or _lp is None
++            or not hasattr(_lm_head, "shard_indices")
++            or int(getattr(_lm_head, "tp_size", 1)) != 4
++            or getattr(_lp, "soft_cap", None) is not None
++            or float(getattr(_lp, "scale", 1.0)) != 1.0
++            or not hasattr(torch.ops, "rsi_ascendc")
++            or not hasattr(torch.ops.rsi_ascendc, "p2p_hccs_local_argmax_out")
++        ):
++            return None
++        from vllm_ascend.patch.worker.patch_rsi_p2p_hccs import is_p2p_hccs_ready
++        if not is_p2p_hccs_ready(4):
++            return None
++
++        local_logits = _lp._apply_head(_lm_head, sample_hidden_states, None)
++        if not local_logits.is_contiguous():
++            local_logits = local_logits.contiguous()
++        if local_logits.ndim != 2 or local_logits.dtype not in (torch.bfloat16, torch.float32):
++            return None
++        si = _lm_head.shard_indices
++        vocab_start = int(si.org_vocab_start_index)
++        valid_local = int(si.num_org_elements)
++        if not (0 < valid_local <= int(local_logits.shape[1])):
++            return None
++
++        target_argmax = torch.empty(
++            (local_logits.shape[0],), dtype=torch.int64, device=local_logits.device
++        )
++        torch.ops.rsi_ascendc.p2p_hccs_local_argmax_out(
++            local_logits, target_argmax, vocab_start, valid_local
++        )
++
++        from vllm.v1.worker.gpu.input_batch import get_num_sampled_and_rejected
++        from vllm.v1.worker.gpu.sample.output import SamplerOutput
++
++        if use_spec:
++            from vllm.v1.worker.gpu.spec_decode.rejection_sampler import gather_draft_sampled
++            rs = self.rejection_sampler
++            assert rs is not None
++            draft_sampled, _ = gather_draft_sampled(
++                input_batch.input_ids,
++                input_batch.positions,
++                input_batch.logits_indices,
++                input_batch.expanded_idx_mapping,
++                input_batch.expanded_local_pos,
++                self.sampler.req_states.prefill_len.gpu,
++            )
++            sampled = torch.empty(
++                (input_batch.num_reqs, rs.num_speculative_steps + 1),
++                dtype=torch.int32,
++                device=self.device,
++            )
++            num_sampled = torch.empty(
++                (input_batch.num_reqs,), dtype=torch.int32, device=self.device
++            )
++            torch.ops.rsi_ascendc.greedy_verify_from_argmax_out(
++                target_argmax,
++                draft_sampled,
++                input_batch.cu_num_logits,
++                sampled,
++                num_sampled,
++            )
++            num_sampled, num_rejected = get_num_sampled_and_rejected(
++                num_sampled,
++                input_batch.seq_lens,
++                input_batch.cu_num_logits,
++                input_batch.idx_mapping,
++                self.sampler.req_states.prefill_len.gpu,
++            )
++            if not getattr(self, "_w7_target_p2p_spec_logged", False):
++                self._w7_target_p2p_spec_logged = True
++                logger.info(
++                    "[Wave 7.3] HIT Target Greedy P2P Local ArgMax + 1-Kernel Verify (ZERO hcom_allGather, ZERO 248K Triton)! reqs=%d logits=%d",
++                    input_batch.num_reqs, int(local_logits.shape[0]),
++                )
++            return SamplerOutput(
++                sampled_token_ids=sampled,
++                logprobs_tensors=None,
++                num_nans=None,
++                num_sampled=num_sampled,
++                num_rejected=num_rejected,
++                sampling_mask_tensors=None,
++            )
++        else:
++            num_sampled, num_rejected = get_num_sampled_and_rejected(
++                input_batch.seq_lens.new_ones(input_batch.num_reqs),
++                input_batch.seq_lens,
++                input_batch.cu_num_logits,
++                input_batch.idx_mapping,
++                self.sampler.req_states.prefill_len.gpu,
++            )
++            if not getattr(self, "_w7_target_p2p_nonspec_logged", False):
++                self._w7_target_p2p_nonspec_logged = True
++                logger.info(
++                    "[Wave 7.3] HIT Target Non-Spec Greedy P2P Local ArgMax (ZERO hcom_allGather)! reqs=%d logits=%d",
++                    input_batch.num_reqs, int(local_logits.shape[0]),
++                )
++            return SamplerOutput(
++                sampled_token_ids=target_argmax.view(-1, 1),
++                logprobs_tensors=None,
++                num_nans=None,
++                num_sampled=num_sampled,
++                num_rejected=num_rejected,
++                sampling_mask_tensors=None,
++            )
++
+     def sample(
+         self,
+         hidden_states: torch.Tensor,
+@@ -1763,6 +1919,11 @@
+             logits = logits[:, : self.vocab_size]
+         else:
+             sample_hidden_states = hidden_states[input_batch.logits_indices]
++            _w7_out = self._try_w7_target_p2p_greedy_sample(
++                sample_hidden_states, input_batch, grammar_output
++            )
++            if _w7_out is not None:
++                return _w7_out, _w7_out.num_sampled, _w7_out.num_rejected
+             logits = self.model_state.compute_sample_logits(sample_hidden_states)
+
+         if self.masked_token_ids is not None:
+@@ -1944,7 +2105,11 @@
+             allow_ubatching=(
+                 self.ubatch_runner is not None and not skip_attn_for_dummy_run
+             ),
+-            uniform_decode=uniform_tok_count == self.decode_query_len,
++            uniform_decode=(
++                uniform_tok_count in (1, self.decode_query_len)
++                if os.environ.get("RSI_W7_DECODE_QLEN1_GRAPH", "0") == "1"
++                else uniform_tok_count == self.decode_query_len
++            ),
+             allow_skip_drafts=scheduler_output.skip_drafts,
+         )
+
+@@ -2453,9 +2618,33 @@
+                 self.pcp_manager.sync_drafts(
+                     draft_tokens, input_batch.idx_mapping, self.speculator.draft_logits
+                 )
+-            if num_spec_tokens < self.num_speculative_steps:
+-                draft_tokens[:, num_spec_tokens:] = -1
+-            self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
++            _w6_reused_drafts = None
++            import os as _os_w6s
++            if (
++                _os_w6s.environ.get("RSI_W6_FUSED_DISPATCH", "0") == "1"
++                and input_batch.idx_mapping.shape[0] <= 64
++                and draft_tokens.dtype == torch.int64
++                and self.req_states.draft_tokens.dtype == torch.int64
++                and hasattr(torch.ops, "rsi_ascendc")
++                and hasattr(torch.ops.rsi_ascendc, "scatter_draft_tokens_out")
++            ):
++                torch.ops.rsi_ascendc.scatter_draft_tokens_out(
++                    self.req_states.draft_tokens,
++                    input_batch.idx_mapping,
++                    draft_tokens,
++                    int(num_spec_tokens),
++                )
++                _w6_reused_drafts = draft_tokens
++                if not getattr(self, "_w6_logged_scatter", False):
++                    self._w6_logged_scatter = True
++                    logger.info(
++                        "[W6 Dispatch] HIT 8-in-1 AscendC scatter_draft_tokens_out! reqs=%d steps=%d nspec=%d",
++                        input_batch.idx_mapping.shape[0], draft_tokens.shape[1], int(num_spec_tokens),
++                    )
++            else:
++                if num_spec_tokens < self.num_speculative_steps:
++                    draft_tokens[:, num_spec_tokens:] = -1
++                self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
+             if self.adaptive_verification is not None:
+                 self.adaptive_verification.record_confidences(
+                     self.speculator.draft_token_confidence_probs, input_batch
+@@ -2464,7 +2653,10 @@
+         if self.num_speculative_steps > 0:
+             # Spec-decode and diffusion LLMs both use draft tokens but the latter does
+             # not have a speculator (i.e. self.speculator is None)
+-            draft_tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
++            if locals().get("_w6_reused_drafts") is not None:
++                draft_tokens = _w6_reused_drafts
++            else:
++                draft_tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
+             self.draft_tokens_handler.set_draft_tokens(
+                 input_batch, draft_tokens[:, :num_spec_tokens]
+             )
+@@ -2487,10 +2679,36 @@
+         """
+         if self.speculator is None or input_batch.num_draft_tokens_per_req is None:
+             return None, None
++        import os as _os_w6st
++        num_bonus_tokens = self.model_state.num_new_sampled_tokens_per_step
++        _nr = input_batch.idx_mapping.shape[0]
++        if (
++            _os_w6st.environ.get("RSI_W6_FUSED_DISPATCH", "0") == "1"
++            and 0 < _nr <= 64
++            and self.req_states.draft_tokens.dtype == torch.int64
++            and hasattr(torch.ops, "rsi_ascendc")
++            and hasattr(torch.ops.rsi_ascendc, "compute_draft_stats_out")
++        ):
++            num_drafted = torch.empty(_nr, dtype=torch.int64, device=input_batch.idx_mapping.device)
++            num_verified = torch.empty(_nr, dtype=torch.int64, device=input_batch.idx_mapping.device)
++            torch.ops.rsi_ascendc.compute_draft_stats_out(
++                self.req_states.draft_tokens,
++                input_batch.idx_mapping,
++                input_batch.cu_num_logits,
++                num_drafted,
++                num_verified,
++                int(num_bonus_tokens),
++            )
++            if not getattr(self, "_w6_logged_dstats", False):
++                self._w6_logged_dstats = True
++                logger.info(
++                    "[W6 Dispatch] HIT 10-in-1 AscendC compute_draft_stats_out! reqs=%d steps=%d bonus=%d",
++                    _nr, self.req_states.draft_tokens.shape[1], int(num_bonus_tokens),
++                )
++            return num_drafted, num_verified
+         draft_tokens = self.req_states.draft_tokens[input_batch.idx_mapping]
+         # -1 marks a draft slot without a draft token.
+         num_drafted = (draft_tokens != -1).sum(dim=-1)
+-        num_bonus_tokens = self.model_state.num_new_sampled_tokens_per_step
+         num_in_forward = input_batch.cu_num_logits.diff() - num_bonus_tokens
+         num_verified = torch.minimum(num_in_forward, num_drafted)
+         return num_drafted, num_verified
+--- a/vllm/vllm/v1/worker/gpu/sample/greedy_argmax.py
++++ b/vllm/vllm/v1/worker/gpu/sample/greedy_argmax.py
+@@ -35,10 +35,44 @@
+     tl.store(OUT + row, tl.load(PI + row * SPLITS + part).to(tl.int64))
+
+
++_W5_ARGMAX_WS: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
++_W5_ARGMAX_LOGGED = False
++
++
++def _w5_get_argmax_ws(device: torch.device, rows: int) -> tuple[torch.Tensor, torch.Tensor]:
++    idx = device.index if device.index is not None else 0
++    ws = _W5_ARGMAX_WS.get(idx)
++    need = max(256, rows) * 48
++    if ws is None or ws[0].numel() < need:
++        pv = torch.empty(need, dtype=torch.float32, device=device)
++        pi = torch.empty(need, dtype=torch.int32, device=device)
++        ws = (pv, pi)
++        _W5_ARGMAX_WS[idx] = ws
++    return ws
++
++
+ def greedy_argmax(logits: torch.Tensor) -> torch.Tensor:
+     """Like `logits.argmax(dim=-1)`, but treats NaNs as -inf on every path.
+     Ties resolve to the first index.
+     """
++    import os as _os
++    if (
++        logits.device.type == "npu"
++        and _os.environ.get("RSI_W5_ASCENDC_ARGMAX", "1") == "1"
++        and logits.dtype in (torch.bfloat16, torch.float32)
++        and logits.ndim == 2
++        and logits.is_contiguous()
++        and logits.shape[1] >= 4096
++        and hasattr(torch.ops, "rsi_ascendc")
++        and hasattr(torch.ops.rsi_ascendc, "greedy_argmax_out")
++    ):
++        rows = logits.shape[0]
++        out = torch.empty(rows, dtype=torch.int64, device=logits.device)
++        if rows == 0:
++            return out
++        pv, pi = _w5_get_argmax_ws(logits.device, rows)
++        torch.ops.rsi_ascendc.greedy_argmax_out(logits, pv, pi, out)
++        return out
+     if (
+         not (logits.is_cuda or logits.is_xpu)
+         or logits.dtype not in (torch.bfloat16, torch.float32)
+--- a/vllm/vllm/v1/worker/gpu/spec_decode/rejection_sampler.py
++++ b/vllm/vllm/v1/worker/gpu/spec_decode/rejection_sampler.py
+@@ -131,6 +131,15 @@
+     set to -1 so that the rejection kernels reject them.
+     """
+     num_logits = logits_indices.shape[0]
++    if (
++        num_logits > 0
++        and input_ids.dtype == torch.int32
++        and hasattr(torch.ops, "rsi_ascendc")
++        and hasattr(torch.ops.rsi_ascendc, "gather_draft_sampled")
++    ):
++        return torch.ops.rsi_ascendc.gather_draft_sampled(
++            input_ids, positions, logits_indices, expanded_idx_mapping, expanded_local_pos, prefill_len
++        )
+     draft_sampled = input_ids.new_empty(num_logits)
+     pos = positions.new_empty(num_logits)
+     BLOCK_SIZE = 1024
+@@ -283,6 +292,13 @@
+             expanded_local_pos,
+             seq_lens_upper_bound_np,
+         )
++        try:
++            import vllm_ascend.ops.triton.spec_decode.resample as _w4_rs_mod
++            _w4_rs_mod._W4_ALL_GREEDY = bool(
++                np.all(self.sampler.sampling_states.temperature.np[idx_mapping_np] == 0.0)
++            )
++        except Exception:
++            pass
+         sampled, num_sampled = rejection_sample(
+             processed_logits,
+             draft_logits,
+--- a/vllm/vllm/v1/worker/gpu/spec_decode/target_dependent_ar/speculator.py
++++ b/vllm/vllm/v1/worker/gpu/spec_decode/target_dependent_ar/speculator.py
+@@ -1,3 +1,4 @@
++import os
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ from typing import Any
+@@ -44,8 +45,10 @@
+             self.vllm_config,
+             self.device,
+             cudagraph_mode,
+-            self.vllm_config.get_decode_cudagraph_query_lens(
+-                self.num_speculative_steps + 1
++            (
++                {**self.vllm_config.get_decode_cudagraph_query_lens(self.num_speculative_steps + 1), 1: 16}
++                if os.environ.get("RSI_W7_DECODE_QLEN1_GRAPH", "0") == "1" and self.num_speculative_steps > 0
++                else self.vllm_config.get_decode_cudagraph_query_lens(self.num_speculative_steps + 1)
+             ),
+             # Draft prefill shares the target's padded attention metadata.
+             varlen_decode=self.enable_adaptive_verification,
+@@ -703,6 +706,31 @@
+     advance_draft_positions: bool = True,
+ ):
+     _, hidden_size = hidden_states.shape
++    import os as _os
++    if (
++        _os.environ.get("RSI_W5_ASCENDC_DRAFT_UPD", "1") == "1"
++        and hidden_states.device.type == "npu"
++        and hidden_states.dtype == torch.bfloat16
++        and next_input_hidden_states.dtype == torch.bfloat16
++        and hasattr(torch.ops, "rsi_ascendc")
++        and hasattr(torch.ops.rsi_ascendc, "update_draft_inputs_out")
++    ):
++        torch.ops.rsi_ascendc.update_draft_inputs_out(
++            output_draft_tokens,
++            next_input_hidden_states,
++            input_buffers.input_ids,
++            input_buffers.positions,
++            sample_src_positions,
++            input_buffers.seq_lens,
++            draft_tokens,
++            current_draft_step,
++            hidden_states,
++            max_model_len,
++            int(num_reqs),
++            int(num_speculative_steps),
++            bool(advance_draft_positions),
++        )
++        return
+     _update_draft_inputs_kernel[(num_reqs,)](
+         output_draft_tokens,
+         output_draft_tokens.stride(0),

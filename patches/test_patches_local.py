@@ -20,7 +20,7 @@ if str(PATCHES) in sys.path:
 
 
 def test_syntax_and_configs() -> None:
-    print("[1/11] Checking Python syntax, Bash syntax, and JSON configs...")
+    print("[1/12] Checking Python syntax, Bash syntax, and JSON configs...")
     py_files = sorted(
         list(PATCHES.rglob("*.py")) + list((ROOT / "config").glob("*.py"))
         + list((ROOT / "eval" / "scripts").glob("*.py"))
@@ -62,7 +62,7 @@ def test_syntax_and_configs() -> None:
 
 
 def test_cpu_set_and_smart_resize() -> None:
-    print("[2/11] Testing CPU set parser & smart_resize...")
+    print("[2/12] Testing CPU set parser & smart_resize...")
     sys.path.insert(0, str(PATCHES / "platform"))
     import patch_mm_opt.sidecar.worker as wmod
 
@@ -98,7 +98,7 @@ def test_cpu_set_and_smart_resize() -> None:
 
 
 def test_batched_patchify_bit_exact() -> None:
-    print("[3/11] Testing 8D batched patchify mathematical bit-exactness...")
+    print("[3/12] Testing 8D batched patchify mathematical bit-exactness...")
     import numpy as np
 
     def hf_ref_patchify_np(imgs_bchw: np.ndarray, ps: int, tps: int, ms: int) -> np.ndarray:
@@ -126,7 +126,7 @@ def test_batched_patchify_bit_exact() -> None:
 
 
 def test_sidecar_worker_and_header_only() -> None:
-    print("[4/11] Testing SidecarWorker (full uint8 + EXIF + RGBA + header_only)...")
+    print("[4/12] Testing SidecarWorker (full uint8 + EXIF + RGBA + header_only)...")
     if importlib.util.find_spec("PIL") is None or importlib.util.find_spec("requests") is None:
         print("  Skipping PIL/requests worker test")
         return
@@ -183,7 +183,7 @@ def test_sidecar_worker_and_header_only() -> None:
 
 
 def test_pd_skip_mm_serialization() -> None:
-    print("[5/11] Testing PD skip-decode-MM metadata serialization...")
+    print("[5/12] Testing PD skip-decode-MM metadata serialization...")
     sys.path.insert(0, str(PATCHES / "platform"))
     import patch_rsi_pd_skip_decode_mm as pdmod
 
@@ -212,7 +212,7 @@ def test_pd_skip_mm_serialization() -> None:
 
 
 def test_diff_profiles_tool() -> None:
-    print("[6/11] Testing diff_profiles.py CSV parser & CAKE bound classifier...")
+    print("[6/12] Testing diff_profiles.py CSV parser & CAKE bound classifier...")
     sys.path.insert(0, str(ROOT / "profiling" / "scripts"))
     import diff_profiles as dp
 
@@ -247,11 +247,12 @@ def test_diff_profiles_tool() -> None:
 
 
 def test_proxy_modes() -> None:
-    print("[7/11] Checking proxy flags against the P and D settings...")
+    print("[7/12] Checking proxy flags against the P and D settings...")
     sys.path.insert(0, str(ROOT / "config"))
     from proxy_args import args
     for prefix, expected in [("b3_off", []), ("iter_004", []), ("ttft_06", ["--strip-d-messages"]),
                              ("ttft_38", ["--strip-d-messages", "--reuse-prefilled-tokens"]),
+                             ("w7_10", ["--strip-d-messages", "--reuse-prefilled-tokens"]),
                              ("w6_pd", ["--strip-d-messages", "--reuse-prefilled-tokens"]),
                              ("ag_iter_009", ["--strip-d-messages", "--reuse-prefilled-tokens"]),
                              ("ttft_43", ["--strip-d-messages", "--reuse-prefilled-tokens"])]:
@@ -260,7 +261,7 @@ def test_proxy_modes() -> None:
 
 
 def test_triton_kernel_helpers() -> None:
-    print("[8/11] Testing patch_rsi_triton_kernels 910B helpers & ODD+EVEN HC guard...")
+    print("[8/12] Testing patch_rsi_triton_kernels 910B helpers & ODD+EVEN HC guard...")
     sys.path.insert(0, str(PATCHES / "worker"))
     import patch_rsi_triton_kernels as tk
 
@@ -291,7 +292,7 @@ def test_triton_kernel_helpers() -> None:
 
 
 def test_deploy_patches_idempotent() -> None:
-    print("[9/11] Testing deploy_patches.sh idempotency, legacy cleanup & strict patch-only scope...")
+    print("[9/12] Testing deploy_patches.sh idempotency, legacy cleanup & strict patch-only scope...")
     with tempfile.TemporaryDirectory() as td:
         mock_rsi = Path(td) / "rsi"
         va_patch = mock_rsi / "src" / "vllm-ascend" / "vllm_ascend" / "patch"
@@ -338,7 +339,7 @@ def test_deploy_patches_idempotent() -> None:
 
 
 def test_009_overlay() -> None:
-    print("[10/11] Checking 009 settings and read-only cache overlay...")
+    print("[10/12] Checking 009 settings and read-only cache overlay...")
     sys.path.insert(0, str(ROOT / "config"))
     from contextlib import redirect_stderr
     from cache_overlay import CACHE, prepare
@@ -375,11 +376,11 @@ def test_009_overlay() -> None:
 
 
 def test_wave6() -> None:
-    print("[11/11] Checking Wave 6 dispatch, kernel sources and overlay isolation...")
+    print("[11/12] Checking Wave 6 dispatch, kernel sources and overlay isolation...")
     import re
     from unittest.mock import patch
     sys.path.insert(0, str(ROOT / "config"))
-    import wave6_overlay as overlay
+    import framework_overlay as overlay
     cfg = json.loads((ROOT / "config/w6_pd_dispatch_cpp.json").read_text())
     assert cfg["framework_overlay"] == "wave6" and cfg["cache_alignment_bytes"] == 4096
     for role in ("prefill", "decode"):
@@ -395,7 +396,7 @@ def test_wave6() -> None:
     assert kernels == {str(p.relative_to(ops)) for p in (ops / "op_kernel").glob("*.asc")}
     assert "op_kernel/rsi_w6_dispatch_ops.asc" in kernels
     registered = (ops / "op_extension/register.cpp").read_text()
-    diff = overlay.PATCH.read_text()
+    diff = overlay.PATCHES["wave6"].read_text()
     assert len(overlay.targets(diff)) == 18
     for op in ("decode_pre_step_fused_out", "compute_draft_stats_out", "scatter_draft_tokens_out"):
         assert op in registered and op in diff
@@ -408,8 +409,8 @@ def test_wave6() -> None:
         base.write_bytes(b"x = 1\r\n")
         sample = src / "example.patch"
         sample.write_text(f"--- a/{name}\n+++ b/{name}\n@@ -1 +1 @@\n-x = 1\n+x = 2\n")
-        with patch.object(overlay, "PATCH", sample):
-            overlay.prepare(src)
+        with patch.dict(overlay.PATCHES, {"wave6": sample}):
+            overlay.prepare(src, "wave6")
             assert base.read_bytes() == b"x = 1\r\n"
             assert (src / "wave6" / name).read_text() == "x = 2\n"
             assert overlay.mounts(cfg, src) == [
@@ -421,6 +422,56 @@ def test_wave6() -> None:
                 pass
             else:
                 raise AssertionError("Stale patches should fail before launch")
+
+
+def test_wave710() -> None:
+    print("[12/12] Checking Wave 7.10 launch, isolation and native operators...")
+    from unittest.mock import patch
+    sys.path.insert(0, str(ROOT / "config"))
+    import framework_overlay as overlay
+
+    filename = "w7_10_sub7_breakthrough.json"
+    assert "config/" + filename in (ROOT / "config/launch_rsi.sh").read_text()
+    cfg = json.loads((ROOT / "config" / filename).read_text())
+    assert cfg["framework_overlay"] == "wave710" and cfg["cache_alignment_bytes"] == 4096
+    p, d = cfg["prefill"]["env"], cfg["decode"]["env"]
+    assert cfg["common"]["speculative_config"]["num_speculative_tokens"] == 2
+    assert cfg["decode"]["speculative_config"]["use_local_argmax_reduction"]
+    assert p["RSI_W7_QSA_TOKEN_TOPK"] == "508" and d["RSI_W7_QSA_TOKEN_TOPK"] == "0"
+    assert p["RSI_W7_PAIR_QO_OVERLAP"] == p["RSI_PREFILL_SP_LOCAL_MOE"] == "1"
+    assert d["RSI_W7_PIN_D_CORE"] == d["RSI_W7_MOE_P2P_SMALL_AR"] == "1"
+    assert d["RSI_W7_MOE_PRUNE_RATIO"] == "0"
+    diff = overlay.PATCHES["wave710"].read_text()
+    assert len(overlay.targets(diff)) == 25
+    assert "RSI_W7_PIN_D_CORE" in diff and "RSI_PREFILL_SP_LOCAL_MOE" in diff
+    ops = PATCHES / "worker/rsi_ascendc_ops"
+    assert "op_kernel/rsi_w7_ops.asc" in (ops / "CMakeLists.txt").read_text()
+    registered = (ops / "op_extension/register.cpp").read_text()
+    for op in ("p2p_hccs_local_argmax_out", "build_qsa_metadata_decode_out",
+               "p2p_hccs_pair_qsp_rs_hc_combine_norm_out", "greedy_verify_from_argmax_out"):
+        assert op in registered
+    with tempfile.TemporaryDirectory() as td:
+        src = Path(td)
+        name = "vllm/vllm/v1/engine/core.py"
+        base = src / name
+        base.parent.mkdir(parents=True)
+        base.write_text("x = 0\n")
+        for version in overlay.PATCHES:
+            sample = src / (version + ".patch")
+            sample.write_text(f"--- a/{name}\n+++ b/{name}\n@@ -1 +1 @@\n-x = 0\n+x = '{version}'\n")
+            with patch.dict(overlay.PATCHES, {version: sample}):
+                overlay.prepare(src, version)
+                assert (src / version / name).read_text() == f"x = '{version}'\n"
+                if version == "wave710":
+                    assert overlay.mounts(cfg, src) == [
+                        f"type=bind,src={src}/wave710/{name},dst=/vllm-workspace/{name},readonly"]
+        assert base.read_text() == "x = 0\n"
+        try:
+            overlay.mounts(dict(cfg, framework_overlay="wave6"), src)
+        except ValueError as exc:
+            assert "wave710" in str(exc)
+        else:
+            raise AssertionError("Wave 7.10 must reject a Wave 6 overlay")
 
 
 if __name__ == "__main__":
@@ -435,4 +486,5 @@ if __name__ == "__main__":
     test_deploy_patches_idempotent()
     test_009_overlay()
     test_wave6()
-    print("\nALL 11/11 LOCAL OFFLINE TESTS PASSED!")
+    test_wave710()
+    print("\nALL 12/12 LOCAL OFFLINE TESTS PASSED!")

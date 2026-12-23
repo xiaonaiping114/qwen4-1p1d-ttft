@@ -45,6 +45,8 @@ _MAMBA_SYNC_OPT = os.environ.get("RSI_MAMBA_SYNC_OPT", "0") == "1"
 _GDN_META_REUSE = os.environ.get("RSI_GDN_META_REUSE", "0") == "1"
 _UPDATABLE_GRAPH_OPT = os.environ.get("RSI_UPDATABLE_GRAPH_OPT", "0") == "1"
 _LM_HEAD_W8A8 = os.environ.get("RSI_LM_HEAD_W8A8", "0") == "1"
+_MTP_LM_HEAD_W8A8 = os.environ.get("RSI_MTP_LM_HEAD_W8A8", "0") == "1"
+_TARGET_LM_HEAD_NZ = os.environ.get("RSI_TARGET_LM_HEAD_NZ", "0") == "1"
 _MERGED_SE_ROUTER = os.environ.get("RSI_MERGED_SE_ROUTER_GEMM", "0") == "1"
 
 _PATCHED = False
@@ -577,7 +579,17 @@ def _apply_lm_head_w8a8() -> None:
                 def _wrapped_pw(self: Any, layer: Any, *args: Any, _orig=orig_pw, **kwargs: Any) -> Any:
                     res = _orig(self, layer, *args, **kwargs)
                     if isinstance(layer, ParallelLMHead):
-                        _prepare_lm_head_w8a8(layer)
+                        if _LM_HEAD_W8A8 or _MTP_LM_HEAD_W8A8:
+                            _prepare_lm_head_w8a8(layer)
+                        if _TARGET_LM_HEAD_NZ and not _LM_HEAD_W8A8 and hasattr(layer, 'weight'):
+                            try:
+                                import torch_npu
+                                _wnz = torch_npu.npu_format_cast(layer.weight.data.contiguous(), _ACL_FORMAT_FRACTAL_NZ)
+                                if torch_npu.get_npu_format(_wnz) == _ACL_FORMAT_FRACTAL_NZ:
+                                    layer.weight.data = _wnz
+                                    layer._rsi_bf16_nz_attempted = True
+                            except Exception:
+                                pass
                     return res
 
                 _wrapped_pw._rsi_lm_w8a8_wrapped = True  # type: ignore[attr-defined]
@@ -595,6 +607,27 @@ def _apply_lm_head_w8a8() -> None:
                     or hidden_states.dtype not in (torch.bfloat16, torch.float16)
                     or hidden_states.numel() == 0
                 ):
+                    return orig_apply(self, lm_head, hidden_states, embedding_bias)
+                _in_mtp = False
+                if not _LM_HEAD_W8A8:
+                    try:
+                        from vllm_ascend.patch.worker.patch_rsi_mtp_local_argmax import _RSI_MTP_LM_TLS
+                        _in_mtp = bool(getattr(_RSI_MTP_LM_TLS, "in_mtp", False))
+                    except Exception:
+                        _in_mtp = False
+                if not _LM_HEAD_W8A8 and not (_MTP_LM_HEAD_W8A8 and _in_mtp):
+                    # Target model path: 100% lossless BF16 (optionally FRACTAL_NZ!)
+                    if _TARGET_LM_HEAD_NZ and hasattr(lm_head, "weight"):
+                        if not getattr(lm_head, "_rsi_bf16_nz_attempted", False) and not torch.npu.is_current_stream_capturing():
+                            lm_head._rsi_bf16_nz_attempted = True
+                            try:
+                                import torch_npu
+                                _wnz = torch_npu.npu_format_cast(lm_head.weight.data.contiguous(), _ACL_FORMAT_FRACTAL_NZ)
+                                if torch_npu.get_npu_format(_wnz) == _ACL_FORMAT_FRACTAL_NZ:
+                                    lm_head.weight.data = _wnz
+                                    logger.info("[patch_rsi_mallm_backbone_opt] ARMED Target BF16 FRACTAL_NZ lm_head!")
+                            except Exception:
+                                pass
                     return orig_apply(self, lm_head, hidden_states, embedding_bias)
                 if not getattr(lm_head, "_rsi_w8a8_ready", False):
                     if not getattr(lm_head, "_rsi_w8a8_attempted", False) and not torch.npu.is_current_stream_capturing():
@@ -767,7 +800,7 @@ def apply() -> None:
         _apply_gdn_meta_reuse()
     if _UPDATABLE_GRAPH_OPT:
         _apply_updatable_graph_opt()
-    if _LM_HEAD_W8A8:
+    if _LM_HEAD_W8A8 or _MTP_LM_HEAD_W8A8 or _TARGET_LM_HEAD_NZ:
         _apply_lm_head_w8a8()
     if _MERGED_SE_ROUTER:
         _apply_merged_se_router_prep()

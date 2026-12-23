@@ -448,6 +448,26 @@ extern void launch_rsi_update_draft_inputs(
     uint32_t hiddenSize, uint32_t numSpecSteps, uint32_t advancePos,
     uint32_t draftIsI64, uint32_t outDraftIsI64);
 
+extern void launch_rsi_p2p_hccs_allreduce_add_hc_combine_norm_small(
+    uint32_t blockDim, void* stream,
+    void* blkLocalAddr, void* sharedLocalAddr, void* resAddr, void* injAddr, void* gammaAddr,
+    void* combAddr, void* normAddr,
+    uint64_t bufAddr0, uint64_t bufAddr1, uint64_t bufAddr2, uint64_t bufAddr3,
+    uint64_t flagAddr0, uint64_t flagAddr1, uint64_t flagAddr2, uint64_t flagAddr3,
+    uint64_t slotBytes, uint32_t rows, uint32_t hcCount, uint32_t groupDim,
+    float eps, uint32_t weightShared, uint32_t injIsFp32,
+    uint32_t myRank, uint32_t worldSize, uint32_t usedCoreNum);
+
+extern void launch_rsi_p2p_hccs_pair_qsp_rs_hc_combine_norm(
+    uint32_t blockDim, void* stream,
+    void* ownedOAddr, void* resAddr, void* injAddr, void* gammaAddr,
+    void* combAddr, void* normAddr,
+    uint64_t bufAddr0, uint64_t bufAddr1, uint64_t bufAddr2, uint64_t bufAddr3,
+    uint64_t flagAddr0, uint64_t flagAddr1, uint64_t flagAddr2, uint64_t flagAddr3,
+    uint64_t slotBytes, uint32_t ownedRows, uint32_t localRows, uint32_t totalRows, uint32_t blk,
+    uint32_t hcCount, uint32_t cols, float eps, uint32_t weightShared,
+    uint32_t myRank, uint32_t worldSize);
+
 extern void launch_rsi_p2p_hccs_allreduce_hc_combine_norm_small(
     uint32_t blockDim, void* stream,
     void* blkLocalAddr, void* resAddr, void* injAddr, void* gammaAddr,
@@ -479,6 +499,43 @@ extern void launch_rsi_scatter_draft_tokens(
     uint32_t blockDim, void* stream,
     void* reqDraftTokens, void* idxMapping, void* draftTokens,
     uint32_t numReqs, uint32_t totalSteps, uint32_t numSpec, uint32_t reqStride, uint32_t srcStride);
+
+
+extern void launch_rsi_hc_add_combine_norm_out(
+    uint32_t blockDim, void* stream,
+    void* residual, void* routed, void* shared, void* injection, void* gammaPlus1Fp32,
+    void* combOut, void* normOut,
+    uint32_t rows, uint32_t hcCount, uint32_t groupDim,
+    float eps, uint32_t weightShared, uint32_t injIsFp32);
+
+extern void launch_rsi_build_qsa_metadata_decode(
+    uint32_t blockDim, void* stream,
+    void* qslAddr, void* seqLensAddr, void* commonSlotAddr, void* btAddr,
+    void* outT2rAddr, void* outLogPosAddr, void* outVisBlkAddr, void* outSlotAddr, void* outKWorkAddr,
+    uint32_t numReqs, uint32_t numMappedTokens, uint32_t numTokens, uint32_t maxNumWork,
+    uint32_t btRows, uint32_t btCols, uint32_t btStride0,
+    uint32_t storageBlockSize, uint32_t compressRatio, uint32_t circularBufferSize, uint32_t buildKWork);
+
+extern void launch_rsi_p2p_hccs_local_argmax(
+    uint32_t blockDim, void* stream,
+    void* logitsAddr, void* outAddr,
+    uint64_t bufAddr0, uint64_t bufAddr1, uint64_t bufAddr2, uint64_t bufAddr3,
+    uint64_t flagAddr0, uint64_t flagAddr1, uint64_t flagAddr2, uint64_t flagAddr3,
+    uint64_t slotBytes,
+    uint32_t rows, uint32_t vocabStride, uint32_t validLocalVocab, uint32_t vocabStart,
+    uint32_t splitsPerRow, uint32_t isFp32, uint32_t myRank, uint32_t worldSize);
+extern void launch_rsi_moe_mask_weights_prune(
+    uint32_t blockDim, void* stream,
+    void* wAddr, void* idAddr, void* outWAddr, void* outIdAddr,
+    uint32_t rows, uint32_t k, int32_t firstExpert, int32_t lastExpert,
+    float pruneRatio, int32_t minK, int32_t dropExpertId, uint32_t usedCoreNum);
+
+extern void launch_rsi_greedy_verify_from_argmax(
+    uint32_t blockDim, void* stream,
+    void* targetArgmaxAddr, void* draftSampledAddr, void* cuNumLogitsAddr,
+    void* outSampledAddr, void* outNumSampledAddr,
+    uint32_t numReqs, uint32_t numLogits, uint32_t sampledStride,
+    uint32_t draftIsI64, uint32_t cuIsI64);
 
 namespace rsi_ascendc {
 
@@ -1561,9 +1618,11 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> split_qkv_rmsnorm_mrope_gate_out_
     uint64_t posStrideAxis = static_cast<uint64_t>(positions.stride(0));
     uint64_t posStrideTok = static_cast<uint64_t>(positions.stride(1));
     uint32_t wIsFp32 = (qwC.scalar_type() == at::kFloat) ? 1U : 0U;
+    uint32_t bd_sqm = static_cast<uint32_t>(std::min<int64_t>(numTokens, 48));
+    if (bd_sqm == 0U) bd_sqm = 1U;
     rsi_launch_async(
         "launch_rsi_split_qkv_rmsnorm_mrope_gate", launch_rsi_split_qkv_rmsnorm_mrope_gate,
-        48U,
+        bd_sqm,
         qkvC.data_ptr(), qwC.data_ptr(), kwC.data_ptr(), csC.data_ptr(), positions.data_ptr(),
         qOut.data_ptr(), kOut.data_ptr(), vOut.data_ptr(), gate_output.data_ptr(),
         static_cast<uint32_t>(numTokens), cacheRows, cacheStride,
@@ -1641,9 +1700,10 @@ std::tuple<at::Tensor, at::Tensor> se_swiglu_gate_split_torch(
     at::Tensor rtOut = (router_dim > 0) ? at::empty({M, router_dim}, mgC.options().dtype(at::kFloat))
                                         : at::empty({0}, mgC.options().dtype(at::kFloat));
     if (M == 0) return {gaOut, rtOut};
+    uint32_t seBd = static_cast<uint32_t>(std::min<int64_t>(M, 48));
     rsi_launch_async(
         "launch_rsi_se_swiglu_gate_split", launch_rsi_se_swiglu_gate_split,
-        48U,
+        seBd,
         mgC.data_ptr(), gaOut.data_ptr(),
         (router_dim > 0) ? rtOut.data_ptr() : gaOut.data_ptr(),
         static_cast<uint32_t>(M), static_cast<uint32_t>(nTot),
@@ -2080,6 +2140,93 @@ void p2p_hccs_allreduce_hc_combine_norm_small_out_torch(
 }
 
 
+void p2p_hccs_allreduce_add_hc_combine_norm_small_out_torch(
+    const at::Tensor& blk_local,
+    const at::Tensor& shared_local,
+    const at::Tensor& residual,
+    const at::Tensor& injection,
+    const at::Tensor& gamma_plus_1,
+    at::Tensor& comb_out,
+    at::Tensor& norm_out,
+    double eps,
+    int64_t hc_count,
+    int64_t block_dim) {
+    auto& st = get_p2p_state();
+    TORCH_CHECK(st.peersReady && st.worldSize == 4U, "p2p_hccs worldSize=4 not initialized");
+    at::Tensor blkC = blk_local.is_contiguous() ? blk_local : blk_local.contiguous();
+    at::Tensor shC = shared_local.is_contiguous() ? shared_local : shared_local.contiguous();
+    at::Tensor resC = residual.is_contiguous() ? residual : residual.contiguous();
+    at::Tensor injC = injection.is_contiguous() ? injection : injection.contiguous();
+    at::Tensor gamC = gamma_plus_1.is_contiguous() ? gamma_plus_1 : gamma_plus_1.contiguous();
+    const int64_t rows = blkC.size(0);
+    const int64_t groupDim = blkC.size(1);
+    TORCH_CHECK(rows > 0 && rows * hc_count <= 1024 && groupDim <= 4096 && (groupDim % 16) == 0,
+                "invalid shape for p2p_hccs_allreduce_add_hc_combine_norm_small");
+    TORCH_CHECK(shC.size(0) == rows && shC.size(1) == groupDim,
+                "shared_local shape mismatch in p2p_hccs_allreduce_add_hc_combine_norm_small");
+    TORCH_CHECK(static_cast<uint64_t>(rows * groupDim * 2) <= st.slotBytes, "exceeds P2P slotBytes");
+    const uint32_t weightShared = (gamC.numel() == groupDim) ? 1U : 0U;
+    const uint32_t injIsFp32 = (injC.scalar_type() == at::kFloat) ? 1U : 0U;
+    uint32_t bd = (block_dim > 0)
+        ? static_cast<uint32_t>(std::min<int64_t>(block_dim, 48))
+        : static_cast<uint32_t>(rows == 1 ? std::min<int64_t>(hc_count, 48) : std::min<int64_t>(rows, 48));
+    rsi_launch_async(
+        "launch_rsi_p2p_hccs_allreduce_add_hc_combine_norm_small",
+        launch_rsi_p2p_hccs_allreduce_add_hc_combine_norm_small,
+        bd,
+        blkC.data_ptr(), shC.data_ptr(), resC.data_ptr(), injC.data_ptr(), gamC.data_ptr(),
+        comb_out.data_ptr(), norm_out.data_ptr(),
+        st.peerBase[0], st.peerBase[1], st.peerBase[2], st.peerBase[3],
+        st.peerFlag[0], st.peerFlag[1], st.peerFlag[2], st.peerFlag[3],
+        st.slotBytes, static_cast<uint32_t>(rows), static_cast<uint32_t>(hc_count),
+        static_cast<uint32_t>(groupDim), static_cast<float>(eps),
+        weightShared, injIsFp32, st.myRank, st.worldSize, bd);
+}
+
+void p2p_hccs_pair_qsp_rs_hc_combine_norm_out_torch(
+    const at::Tensor& owned_o_bf16,
+    const at::Tensor& residual,
+    const at::Tensor& injection,
+    const at::Tensor& gamma_plus_1,
+    at::Tensor& comb_out,
+    at::Tensor& norm_out,
+    double eps,
+    int64_t hc_count,
+    int64_t total_rows,
+    int64_t blk) {
+    auto& st = get_p2p_state();
+    TORCH_CHECK(st.peersReady && st.worldSize == 4U, "p2p_hccs worldSize=4 not initialized");
+    at::Tensor oC = owned_o_bf16.is_contiguous() ? owned_o_bf16 : owned_o_bf16.contiguous();
+    at::Tensor resC = residual.is_contiguous() ? residual : residual.contiguous();
+    at::Tensor injC = (injection.scalar_type() == at::kFloat && injection.is_contiguous())
+                          ? injection
+                          : injection.to(at::kFloat).contiguous();
+    at::Tensor gamC = (gamma_plus_1.scalar_type() == at::kFloat && gamma_plus_1.is_contiguous())
+                          ? gamma_plus_1
+                          : gamma_plus_1.to(at::kFloat).contiguous();
+    const int64_t ownedRows = oC.size(0);
+    const int64_t cols = oC.size(1);
+    const int64_t localRows = resC.size(0);
+    TORCH_CHECK(hc_count == 4 && cols == 2048 && blk > 0 && localRows > 0 && total_rows > 0,
+                "p2p_hccs_pair_qsp_rs_hc_combine_norm requires hc=4, cols=2048");
+    const uint64_t needBytes = ((2ULL * static_cast<uint64_t>(localRows) * cols + 255ULL) & ~255ULL)
+                               + 2ULL * static_cast<uint64_t>(localRows) * sizeof(float);
+    TORCH_CHECK(needBytes <= st.slotBytes, "p2p_hccs_pair_qsp_rs_hc_combine_norm exceeds slotBytes");
+    const uint32_t weightShared = (gamC.numel() == cols) ? 1U : 0U;
+    rsi_launch_async(
+        "launch_rsi_p2p_hccs_pair_qsp_rs_hc_combine_norm",
+        launch_rsi_p2p_hccs_pair_qsp_rs_hc_combine_norm,
+        48U,
+        oC.data_ptr(), resC.data_ptr(), injC.data_ptr(), gamC.data_ptr(),
+        comb_out.data_ptr(), norm_out.data_ptr(),
+        st.peerBase[0], st.peerBase[1], st.peerBase[2], st.peerBase[3],
+        st.peerFlag[0], st.peerFlag[1], st.peerFlag[2], st.peerFlag[3],
+        st.slotBytes, static_cast<uint32_t>(ownedRows), static_cast<uint32_t>(localRows),
+        static_cast<uint32_t>(total_rows), static_cast<uint32_t>(blk),
+        static_cast<uint32_t>(hc_count), static_cast<uint32_t>(cols),
+        static_cast<float>(eps), weightShared, st.myRank, st.worldSize);
+}
+
 void decode_pre_step_fused_out_torch(
     const at::Tensor& idx_mapping,
     const at::Tensor& query_start_loc,
@@ -2180,6 +2327,194 @@ void scatter_draft_tokens_out_torch(
         1U,
         req_draft_tokens.data_ptr(), idxC.data_ptr(), draft_tokens.data_ptr(),
         static_cast<uint32_t>(numReqs), totalSteps, static_cast<uint32_t>(num_spec), reqStride, srcStride);
+}
+
+
+void hc_add_combine_norm_out_torch(
+    const at::Tensor& residual,
+    const at::Tensor& routed,
+    const at::Tensor& shared,
+    const at::Tensor& injection,
+    const at::Tensor& gamma_plus_1,
+    at::Tensor& comb_out,
+    at::Tensor& norm_out,
+    double eps,
+    int64_t hc_count) {
+    TORCH_CHECK(residual.is_privateuseone() && residual.scalar_type() == at::kBFloat16 && residual.dim() == 2,
+                "residual must be 2D bf16 on NPU");
+    int64_t rows = residual.size(0);
+    int64_t totalDim = residual.size(1);
+    TORCH_CHECK(hc_count > 0 && totalDim % hc_count == 0, "invalid hc_count");
+    int64_t groupDim = totalDim / hc_count;
+    TORCH_CHECK(groupDim % 16 == 0, "groupDim must be 16-aligned");
+    if (rows == 0) return;
+    at::Tensor resC = residual.is_contiguous() ? residual : residual.contiguous();
+    at::Tensor rC = routed.is_contiguous() ? routed : routed.contiguous();
+    at::Tensor sC = shared.is_contiguous() ? shared : shared.contiguous();
+    at::Tensor injC = injection.is_contiguous() ? injection : injection.contiguous();
+    at::Tensor gC = (gamma_plus_1.scalar_type() == at::kFloat && gamma_plus_1.is_contiguous())
+                        ? gamma_plus_1 : gamma_plus_1.to(at::kFloat).contiguous();
+    uint32_t weightShared = (gC.numel() == groupDim) ? 1U : 0U;
+    uint32_t injIsFp32 = (injC.scalar_type() == at::kFloat) ? 1U : 0U;
+    uint32_t bd = static_cast<uint32_t>(rows < 48 ? rows : 48);
+    if (bd == 0U) bd = 1U;
+    rsi_launch_async(
+        "launch_rsi_hc_add_combine_norm_out", launch_rsi_hc_add_combine_norm_out,
+        bd,
+        resC.data_ptr(), rC.data_ptr(), sC.data_ptr(), injC.data_ptr(), gC.data_ptr(),
+        comb_out.data_ptr(), norm_out.data_ptr(),
+        static_cast<uint32_t>(rows), static_cast<uint32_t>(hc_count), static_cast<uint32_t>(groupDim),
+        static_cast<float>(eps), weightShared, injIsFp32);
+}
+
+void build_qsa_metadata_decode_out_torch(
+    const at::Tensor& query_start_loc,
+    const at::Tensor& seq_lens,
+    const at::Tensor& common_slot_mapping,
+    const at::Tensor& block_table,
+    at::Tensor& token_to_req,
+    at::Tensor& logical_positions,
+    at::Tensor& visible_blocks,
+    at::Tensor& slot_mapping,
+    at::Tensor& k_work_metadata,
+    int64_t num_reqs,
+    int64_t num_mapped_tokens,
+    int64_t num_tokens,
+    int64_t max_num_work,
+    int64_t storage_block_size,
+    int64_t compress_ratio,
+    int64_t circular_buffer_size,
+    bool build_k_work) {
+    TORCH_CHECK(num_reqs > 0 && num_reqs <= 256 && num_tokens <= 1024 && max_num_work <= 1024,
+                "build_qsa_metadata_decode_out bounds exceeded");
+    at::Tensor qslC = query_start_loc.is_contiguous() ? query_start_loc : query_start_loc.contiguous();
+    at::Tensor seqC = seq_lens.is_contiguous() ? seq_lens : seq_lens.contiguous();
+    at::Tensor csC = common_slot_mapping.is_contiguous() ? common_slot_mapping : common_slot_mapping.contiguous();
+    int64_t btRows = block_table.dim() == 2 ? block_table.size(0) : 0;
+    int64_t btCols = block_table.dim() == 2 ? block_table.size(1) : 0;
+    int64_t btStride0 = block_table.dim() == 2 ? block_table.stride(0) : 0;
+    void* kwPtr = (build_k_work && max_num_work > 0) ? k_work_metadata.data_ptr() : token_to_req.data_ptr();
+    void* csPtr = (num_tokens > 0 && csC.numel() > 0) ? csC.data_ptr() : slot_mapping.data_ptr();
+    void* btPtr = (btRows > 0 && btCols > 0) ? block_table.data_ptr() : qslC.data_ptr();
+    rsi_launch_async(
+        "launch_rsi_build_qsa_metadata_decode", launch_rsi_build_qsa_metadata_decode,
+        1U,
+        qslC.data_ptr(), seqC.data_ptr(), csPtr, btPtr,
+        token_to_req.data_ptr(), logical_positions.data_ptr(), visible_blocks.data_ptr(),
+        slot_mapping.data_ptr(), kwPtr,
+        static_cast<uint32_t>(num_reqs), static_cast<uint32_t>(num_mapped_tokens),
+        static_cast<uint32_t>(num_tokens), static_cast<uint32_t>(max_num_work),
+        static_cast<uint32_t>(btRows), static_cast<uint32_t>(btCols), static_cast<uint32_t>(btStride0),
+        static_cast<uint32_t>(storage_block_size), static_cast<uint32_t>(compress_ratio),
+        static_cast<uint32_t>(circular_buffer_size), build_k_work ? 1U : 0U);
+}
+
+void p2p_hccs_local_argmax_out_torch(
+    const at::Tensor& logits,
+    at::Tensor& out,
+    int64_t vocab_start,
+    int64_t valid_local_vocab) {
+    auto& st = get_p2p_state();
+    TORCH_CHECK(st.peersReady && st.worldSize >= 1U && st.worldSize <= 4U, "p2p_hccs not initialized");
+    TORCH_CHECK(logits.is_privateuseone() && logits.dim() == 2 && logits.is_contiguous(), "logits must be 2D contiguous NPU");
+    TORCH_CHECK(logits.scalar_type() == at::kBFloat16 || logits.scalar_type() == at::kFloat, "logits must be bf16 or fp32");
+    TORCH_CHECK(out.is_privateuseone() && out.is_contiguous() && out.scalar_type() == at::kLong, "out must be contiguous int64 NPU");
+    int64_t rows = logits.size(0);
+    int64_t vocabStride = logits.size(1);
+    if (rows == 0) return;
+    TORCH_CHECK(rows <= 256 && valid_local_vocab > 0 && valid_local_vocab <= vocabStride, "invalid local_argmax shape");
+    TORCH_CHECK(st.slotBytes >= 131072ULL, "p2p slotBytes too small for local_argmax");
+    uint32_t isFp32 = (logits.scalar_type() == at::kFloat) ? 1U : 0U;
+    uint32_t splitsPerRow = (rows <= 48) ? static_cast<uint32_t>(48 / rows) : 1U;
+    if (splitsPerRow == 0U) splitsPerRow = 1U;
+    uint32_t bd = 48U;
+    rsi_launch_async(
+        "launch_rsi_p2p_hccs_local_argmax", launch_rsi_p2p_hccs_local_argmax,
+        bd,
+        logits.data_ptr(), out.data_ptr(),
+        st.peerBase[0], st.peerBase[1], st.peerBase[2], st.peerBase[3],
+        st.peerFlag[0], st.peerFlag[1], st.peerFlag[2], st.peerFlag[3],
+        st.slotBytes,
+        static_cast<uint32_t>(rows), static_cast<uint32_t>(vocabStride),
+        static_cast<uint32_t>(valid_local_vocab), static_cast<uint32_t>(vocab_start),
+        splitsPerRow, isFp32, st.myRank, st.worldSize);
+}
+
+
+void greedy_verify_from_argmax_out_torch(
+    const at::Tensor& target_argmax,
+    const at::Tensor& draft_sampled,
+    const at::Tensor& cu_num_logits,
+    at::Tensor& sampled,
+    at::Tensor& num_sampled) {
+    int64_t numReqs = sampled.size(0);
+    int64_t sampledStride = sampled.size(1);
+    int64_t numLogits = target_argmax.size(0);
+    if (numReqs == 0 || numLogits == 0) return;
+    TORCH_CHECK(numReqs <= 256 && numLogits <= 256 && numReqs * sampledStride <= 4096,
+                "greedy_verify_from_argmax_out bounds exceeded");
+    at::Tensor tC = target_argmax.is_contiguous() ? target_argmax : target_argmax.contiguous();
+    at::Tensor dC = draft_sampled.is_contiguous() ? draft_sampled : draft_sampled.contiguous();
+    at::Tensor cuC = cu_num_logits.is_contiguous() ? cu_num_logits : cu_num_logits.contiguous();
+    TORCH_CHECK(tC.scalar_type() == at::kLong, "target_argmax must be int64");
+    TORCH_CHECK(dC.scalar_type() == at::kInt || dC.scalar_type() == at::kLong, "draft_sampled must be int32/int64");
+    TORCH_CHECK(cuC.scalar_type() == at::kInt || cuC.scalar_type() == at::kLong, "cu_num_logits must be int32/int64");
+    TORCH_CHECK(sampled.is_contiguous() && sampled.scalar_type() == at::kInt, "sampled must be contiguous int32");
+    TORCH_CHECK(num_sampled.is_contiguous() && num_sampled.scalar_type() == at::kInt, "num_sampled must be contiguous int32");
+    uint32_t draftIsI64 = (dC.scalar_type() == at::kLong) ? 1U : 0U;
+    uint32_t cuIsI64 = (cuC.scalar_type() == at::kLong) ? 1U : 0U;
+    rsi_launch_async(
+        "launch_rsi_greedy_verify_from_argmax", launch_rsi_greedy_verify_from_argmax,
+        1U,
+        tC.data_ptr(), dC.data_ptr(), cuC.data_ptr(),
+        sampled.data_ptr(), num_sampled.data_ptr(),
+        static_cast<uint32_t>(numReqs), static_cast<uint32_t>(numLogits),
+        static_cast<uint32_t>(sampledStride), draftIsI64, cuIsI64);
+}
+
+
+std::tuple<at::Tensor, at::Tensor> moe_mask_weights_prune_torch(
+    const at::Tensor& topk_weights,
+    const at::Tensor& topk_ids,
+    int64_t first_expert,
+    int64_t last_expert,
+    double prune_ratio,
+    int64_t min_k,
+    int64_t drop_expert_id) {
+    TORCH_CHECK(topk_weights.is_privateuseone() && topk_ids.is_privateuseone(), "must be on NPU");
+    TORCH_CHECK(topk_weights.dim() == 2 && topk_ids.dim() == 2, "must be 2D [T, K]");
+    int64_t rows = topk_weights.size(0);
+    int64_t k = topk_weights.size(1);
+    TORCH_CHECK(k >= 1 && k <= 16 && topk_ids.size(0) == rows && topk_ids.size(1) == k, "bad shape");
+
+    at::Tensor wF = (topk_weights.scalar_type() == at::kFloat) ? topk_weights : topk_weights.to(at::kFloat);
+    if (!wF.is_contiguous()) wF = wF.contiguous();
+    at::Tensor idI = (topk_ids.scalar_type() == at::kInt) ? topk_ids : topk_ids.to(at::kInt);
+    if (!idI.is_contiguous()) idI = idI.contiguous();
+
+    at::Tensor outW = at::empty({rows, k}, wF.options());
+    at::Tensor outId = at::empty({rows, k}, idI.options());
+    if (rows == 0) {
+        return std::make_tuple(
+            topk_weights.scalar_type() == at::kFloat ? outW : outW.to(topk_weights.scalar_type()),
+            outId);
+    }
+
+    int64_t availCores = 48;
+    uint32_t usedCores = static_cast<uint32_t>(rows < availCores ? rows : availCores);
+    if (usedCores == 0U) usedCores = 1U;
+
+    rsi_launch_async(
+        "launch_rsi_moe_mask_weights_prune", launch_rsi_moe_mask_weights_prune,
+        usedCores,
+        wF.data_ptr(), idI.data_ptr(), outW.data_ptr(), outId.data_ptr(),
+        static_cast<uint32_t>(rows), static_cast<uint32_t>(k),
+        static_cast<int32_t>(first_expert), static_cast<int32_t>(last_expert),
+        static_cast<float>(prune_ratio), static_cast<int32_t>(min_k),
+        static_cast<int32_t>(drop_expert_id), usedCores);
+
+    at::Tensor retW = (topk_weights.scalar_type() == at::kFloat) ? outW : outW.to(topk_weights.scalar_type());
+    return std::make_tuple(retW, outId);
 }
 
 }  // namespace rsi_ascendc

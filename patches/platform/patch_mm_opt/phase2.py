@@ -13,6 +13,7 @@ Intercepts `vllm.v1.worker.gpu.mm.encoder_runner.EncoderRunner.execute_mm_encode
     filling non-owned slots with zero-cost views into a single reusable uint8 buffer (~4x faster!).
 """
 from __future__ import annotations
+_W7_ACTIVE_LOADED_MAP = None
 
 import atexit
 import itertools
@@ -214,11 +215,21 @@ def apply_phase2_patch() -> None:
             loaded_tensors = list(_load_executor.map(_load_npy_from_shm, paths))
             loaded_map = {idx: t for (idx, _), t in zip(to_load, loaded_tensors)}
 
+        _w7_zero_cat = (
+            os.environ.get("RSI_W7_VIT_ZERO_CAT", "0") == "1"
+            and owned_set is not None
+            and len(sidecar_indices) == len(mm_kwargs)
+            and len(sidecar_indices) > 1
+            and all(mm_kwargs[i][0] == "image" for i, _ in sidecar_indices)
+        )
+        _empty_u8 = torch.empty(0, dtype=torch.uint8) if _w7_zero_cat else None
         resolved_mm_kwargs = list(mm_kwargs)
         for idx, _path in sidecar_indices:
             mod, item = resolved_mm_kwargs[idx]
             orig_pv = item["pixel_values"]
-            if idx in loaded_map:
+            if _w7_zero_cat:
+                pv_tensor = _empty_u8
+            elif idx in loaded_map:
                 pv_tensor = loaded_map[idx]
             else:
                 hw = item["image_hw"].data.reshape(-1).tolist()
@@ -242,6 +253,13 @@ def apply_phase2_patch() -> None:
                 owned_set is not None,
             )
 
+        if _w7_zero_cat:
+            global _W7_ACTIVE_LOADED_MAP
+            _W7_ACTIVE_LOADED_MAP = (loaded_map, len(sidecar_indices))
+            try:
+                return _orig_execute_mm_encoder(self, resolved_mm_kwargs)
+            finally:
+                _W7_ACTIVE_LOADED_MAP = None
         return _orig_execute_mm_encoder(self, resolved_mm_kwargs)
 
     EncoderRunner.execute_mm_encoder = _sidecar_execute_mm_encoder

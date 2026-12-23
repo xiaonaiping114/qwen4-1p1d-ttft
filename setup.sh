@@ -29,7 +29,7 @@ else
     done
 fi
 bash patches/deploy_patches.sh "$tmp/vllm-ascend"
-python3 config/wave6_overlay.py --prepare "$tmp"
+python3 config/framework_overlay.py --prepare "$tmp"
 docker run --rm --pull never --runtime ascend --network none \
     -e TORCH_DEVICE_BACKEND_AUTOLOAD=0 \
     -v "$tmp/vllm-ascend:/vllm-workspace/vllm-ascend" \

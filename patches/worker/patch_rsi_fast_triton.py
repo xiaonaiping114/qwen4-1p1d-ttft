@@ -842,9 +842,18 @@ def apply() -> None:
                                     first_expert_idx,
                                     last_expert_idx,
                                 )
-                            topk_weights = torch.ops.rsi_ascendc.moe_mask_weights(
-                                topk_weights, topk_ids, int(first_expert_idx), int(last_expert_idx)
-                            )
+                            _pr_ratio = float(os.environ.get("RSI_W7_MOE_PRUNE_RATIO", "0") or "0")
+                            _pr_min_k = int(os.environ.get("RSI_W7_MOE_PRUNE_MIN_K", "6") or "6")
+                            if _pr_ratio > 0.0 and hasattr(torch.ops.rsi_ascendc, "moe_mask_weights_prune"):
+                                _drop_id = int(last_expert_idx) % int(global_num_experts)
+                                topk_weights, topk_ids = torch.ops.rsi_ascendc.moe_mask_weights_prune(
+                                    topk_weights, topk_ids, int(first_expert_idx), int(last_expert_idx),
+                                    _pr_ratio, _pr_min_k, _drop_id,
+                                )
+                            else:
+                                topk_weights = torch.ops.rsi_ascendc.moe_mask_weights(
+                                    topk_weights, topk_ids, int(first_expert_idx), int(last_expert_idx)
+                                )
                             sorted_hidden_states, expanded_row_idx, expert_tokens, dynamic_scale = (
                                 _td.DeviceOperator.npu_moe_init_routing(
                                     hidden_states,
@@ -913,7 +922,7 @@ def apply() -> None:
                     and z.stride(-1) == 1
                     and z.stride(1) == z.shape[2]
                     and x.is_contiguous()
-                    and z.shape[0] >= 16
+                    and z.shape[0] >= 1
                     and z.shape[1] <= 16
                     and z.shape[2] % 16 == 0
                     and activation in ("swish", "silu", "sigmoid")
@@ -969,4 +978,143 @@ def apply() -> None:
         logger.warning("[patch_rsi_fast_triton] Failed to install: %s", e)
 
 
+
+def _w7_patch_qsa_metadata() -> None:
+    if os.environ.get("RSI_W7_ASCENDC_QSA_META", "0") != "1":
+        return
+    try:
+        from vllm.models.qwen4_exp.common import qsa_indexer as _qi
+        try:
+            import vllm_ascend.models.qwen4_exp.qsa as _va_qsa
+        except Exception:
+            _va_qsa = None
+        orig_fn = _qi._build_qsa_metadata_torch
+        _logged = [False]
+        _dummy_kw = {}
+
+        def _w7_build_qsa_metadata(
+            common_attn_metadata,
+            token_to_req_buffer,
+            logical_positions_buffer,
+            visible_blocks_buffer,
+            slot_mapping_buffer,
+            *,
+            storage_block_size: int,
+            compress_ratio: int,
+            circular_buffer_size: int = 0,
+            k_work_metadata_buffer=None,
+            request_capacity=None,
+        ):
+            num_tokens = int(common_attn_metadata.num_actual_tokens)
+            num_reqs = int(common_attn_metadata.query_start_loc.shape[0]) - 1
+            max_num_work = int(k_work_metadata_buffer.shape[0]) if k_work_metadata_buffer is not None else 0
+            if (
+                0 < num_reqs <= 256
+                and num_tokens <= 1024
+                and max_num_work <= 1024
+                and common_attn_metadata.query_start_loc.device.type == "npu"
+                and hasattr(torch.ops, "rsi_ascendc")
+                and hasattr(torch.ops.rsi_ascendc, "build_qsa_metadata_decode_out")
+            ):
+                num_mapped = int(common_attn_metadata.query_start_loc_cpu[-1])
+                t2r = token_to_req_buffer[:num_tokens]
+                lpos = logical_positions_buffer[:num_tokens]
+                vis = visible_blocks_buffer[:num_tokens]
+                slot = slot_mapping_buffer[:num_tokens]
+                build_kw = k_work_metadata_buffer is not None
+                if build_kw:
+                    kw_buf = k_work_metadata_buffer
+                else:
+                    dev = common_attn_metadata.query_start_loc.device
+                    kw_buf = _dummy_kw.get(dev)
+                    if kw_buf is None:
+                        kw_buf = torch.empty((0, 2), dtype=torch.int32, device=dev)
+                        _dummy_kw[dev] = kw_buf
+                torch.ops.rsi_ascendc.build_qsa_metadata_decode_out(
+                    common_attn_metadata.query_start_loc,
+                    common_attn_metadata.seq_lens,
+                    common_attn_metadata.slot_mapping,
+                    common_attn_metadata.block_table_tensor,
+                    t2r,
+                    lpos,
+                    vis,
+                    slot,
+                    kw_buf,
+                    num_reqs,
+                    num_mapped,
+                    num_tokens,
+                    max_num_work,
+                    int(storage_block_size),
+                    int(compress_ratio),
+                    int(circular_buffer_size),
+                    bool(build_kw),
+                )
+                if not _logged[0]:
+                    _logged[0] = True
+                    logger.info(
+                        "[patch_rsi_fast_triton] HIT Wave 7.2 1-Kernel AscendC build_qsa_metadata_decode_out! reqs=%d tok=%d kw=%d cr=%d cbs=%d",
+                        num_reqs, num_tokens, max_num_work, int(compress_ratio), int(circular_buffer_size),
+                    )
+                if circular_buffer_size == 0 and compress_ratio == 1:
+                    slot = common_attn_metadata.slot_mapping[:num_tokens]
+                return t2r, lpos, vis, slot
+            return orig_fn(
+                common_attn_metadata,
+                token_to_req_buffer,
+                logical_positions_buffer,
+                visible_blocks_buffer,
+                slot_mapping_buffer,
+                storage_block_size=storage_block_size,
+                compress_ratio=compress_ratio,
+                circular_buffer_size=circular_buffer_size,
+                k_work_metadata_buffer=k_work_metadata_buffer,
+                request_capacity=request_capacity,
+            )
+
+        _qi.build_qsa_metadata = _w7_build_qsa_metadata
+        if _va_qsa is not None and hasattr(_va_qsa, "qsa_indexer"):
+            _va_qsa.qsa_indexer.build_qsa_metadata = _w7_build_qsa_metadata
+        logger.info("[patch_rsi_fast_triton] Armed Wave 7.2 1-Kernel AscendC QSA metadata builder")
+    except Exception as exc:
+        logger.warning("[patch_rsi_fast_triton] Wave 7.2 QSA metadata hook failed: %s", exc)
+
 apply()
+_w7_patch_qsa_metadata()
+
+
+# Wave 7.4: Zero-Transpose QSA canonical_qsa_rope_positions (eliminates 20x Transpose("3,4;2") = -0.36ms/step!)
+try:
+    import os as _os_qt
+    if _os_qt.environ.get("RSI_W7_ZERO_QSA_TRANSPOSE", "0") == "1":
+        from vllm.models.qwen4_exp.common import qsa_indexer as _qsa_idx_mod
+        from vllm_ascend.models.qwen4_exp import input_adapter as _ia_mod
+        _orig_canon = _qsa_idx_mod.canonical_qsa_rope_positions
+        if not getattr(_orig_canon, "_rsi_w7_zero_t_wrapped", False):
+            _w7_qt_logged = [False]
+            def _rsi_w7_canonical_qsa_rope_positions(positions: torch.Tensor) -> torch.Tensor:
+                if (
+                    not torch.compiler.is_compiling()
+                    and positions.ndim == 2
+                    and positions.shape[0] == 3
+                    and positions.device.type == "npu"
+                    and int(positions.stride(1)) == 1
+                ):
+                    entry = _ia_mod._W7_PREPARED_POS_ROWS.get((positions.data_ptr(), positions.device))
+                    if (
+                        entry is not None
+                        and int(positions.stride(0)) == entry[1]
+                        and int(positions.shape[1]) <= entry[0]
+                    ):
+                        if not _w7_qt_logged[0]:
+                            _w7_qt_logged[0] = True
+                            logger.info(
+                                "[Wave 7.4] HIT Zero-Transpose QSA canonical_qsa_rope_positions! pos=%s -> buf=%s (0x Transpose!)",
+                                tuple(positions.shape), tuple(entry[2].shape),
+                            )
+                        return entry[2][: positions.shape[1]]
+                return _orig_canon(positions)
+            _rsi_w7_canonical_qsa_rope_positions._rsi_w7_zero_t_wrapped = True
+            _qsa_idx_mod.canonical_qsa_rope_positions = _rsi_w7_canonical_qsa_rope_positions
+            logger.info("[Wave 7.4] Armed Zero-Transpose QSA canonical_qsa_rope_positions!")
+except Exception as _exc_qt:
+    logger.warning("[Wave 7.4] Zero-Transpose QSA hook skipped: %s", _exc_qt)

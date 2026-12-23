@@ -639,4 +639,93 @@ void scatter_draft_tokens_out_torch(
     at::Tensor& draft_tokens,
     int64_t num_spec);
 
+
+void hc_add_combine_norm_out_torch(
+    const at::Tensor& residual,
+    const at::Tensor& routed,
+    const at::Tensor& shared,
+    const at::Tensor& injection,
+    const at::Tensor& gamma_plus_1,
+    at::Tensor& comb_out,
+    at::Tensor& norm_out,
+    double eps,
+    int64_t hc_count);
+
+void build_qsa_metadata_decode_out_torch(
+    const at::Tensor& query_start_loc,
+    const at::Tensor& seq_lens,
+    const at::Tensor& common_slot_mapping,
+    const at::Tensor& block_table,
+    at::Tensor& token_to_req,
+    at::Tensor& logical_positions,
+    at::Tensor& visible_blocks,
+    at::Tensor& slot_mapping,
+    at::Tensor& k_work_metadata,
+    int64_t num_reqs,
+    int64_t num_mapped_tokens,
+    int64_t num_tokens,
+    int64_t max_num_work,
+    int64_t storage_block_size,
+    int64_t compress_ratio,
+    int64_t circular_buffer_size,
+    bool build_k_work);
+
+void p2p_hccs_local_argmax_out_torch(
+    const at::Tensor& logits,
+    at::Tensor& out,
+    int64_t vocab_start,
+    int64_t valid_local_vocab);
+
+void greedy_verify_from_argmax_out_torch(
+    const at::Tensor& target_argmax,
+    const at::Tensor& draft_sampled,
+    const at::Tensor& cu_num_logits,
+    at::Tensor& sampled,
+    at::Tensor& num_sampled);
+
+
+void qsa_pack_out_torch(
+    const at::Tensor& block_indices,
+    const at::Tensor& query_positions,
+    const at::Tensor& sequence_lengths,
+    const at::Tensor& token_to_req,
+    at::Tensor& out,
+    int64_t block_topk,
+    int64_t compress_ratio,
+    int64_t output_width);
+
+std::tuple<at::Tensor, at::Tensor> moe_mask_weights_prune_torch(
+    const at::Tensor& topk_weights,
+    const at::Tensor& topk_ids,
+    int64_t first_expert,
+    int64_t last_expert,
+    double prune_ratio,
+    int64_t min_k,
+    int64_t drop_expert_id);
+
+
+void p2p_hccs_allreduce_add_hc_combine_norm_small_out_torch(
+    const at::Tensor& blk_local,
+    const at::Tensor& shared_local,
+    const at::Tensor& residual,
+    const at::Tensor& injection,
+    const at::Tensor& gamma_plus_1,
+    at::Tensor& comb_out,
+    at::Tensor& norm_out,
+    double eps,
+    int64_t hc_count,
+    int64_t weight_shared);
+
+void p2p_hccs_pair_qsp_rs_hc_combine_norm_out_torch(
+    const at::Tensor& owned_o_bf16,
+    const at::Tensor& residual,
+    const at::Tensor& injection,
+    const at::Tensor& gamma_plus_1,
+    at::Tensor& comb_out,
+    at::Tensor& norm_out,
+    double eps,
+    int64_t hc_count,
+    int64_t total_rows,
+    int64_t blk);
+
 }  // namespace rsi_ascendc

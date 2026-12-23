@@ -134,6 +134,15 @@ def _fast_resize_and_patchify(self, image_input, grid_thw):
                 local_idxs = list(img_to_tp[cum_counts[tp_rank] : cum_counts[tp_rank + 1]])
 
                 raw_flat = image_input["pixel_values"]
+                _w7_lmap = None
+                if raw_flat.numel() == 0:
+                    try:
+                        from vllm_ascend.patch.platform.patch_mm_opt import phase2 as _p2_mod
+                        _act = getattr(_p2_mod, "_W7_ACTIVE_LOADED_MAP", None)
+                        if _act is not None and _act[1] == n and all(i in _act[0] for i in local_idxs):
+                            _w7_lmap = _act[0]
+                    except Exception:
+                        _w7_lmap = None
                 sizes = [c * h * w for h, w in hw_list]
                 cum_bytes = [0, *itertools.accumulate(sizes)]
 
@@ -159,9 +168,8 @@ def _fast_resize_and_patchify(self, image_input, grid_thw):
                             _PINNED_U8_BUF[0] = buf
                         local_pin = buf[:total_bytes]
                         for k, i in enumerate(local_idxs):
-                            local_pin[k * per_img_bytes : (k + 1) * per_img_bytes].copy_(
-                                raw_flat[cum_bytes[i] : cum_bytes[i + 1]]
-                            )
+                            src_t = _w7_lmap[i] if _w7_lmap is not None else raw_flat[cum_bytes[i] : cum_bytes[i + 1]]
+                            local_pin[k * per_img_bytes : (k + 1) * per_img_bytes].copy_(src_t)
                         imgs = local_pin.to(self.visual.device, non_blocking=True).float().view(len(local_idxs), c, fh, fw)
                     else:
                         local_cpu = torch.cat([raw_flat[cum_bytes[i] : cum_bytes[i + 1]] for i in local_idxs], dim=0)
@@ -181,7 +189,8 @@ def _fast_resize_and_patchify(self, image_input, grid_thw):
                         h, w = hw_list[idx]
                         _, gh, gw = grid_list[idx]
                         rh, rw = gh * ps, gw * ps
-                        img = raw_flat[cum_bytes[idx] : cum_bytes[idx + 1]].to(self.visual.device, non_blocking=True).float().view(1, c, h, w)
+                        src_t = _w7_lmap[idx] if _w7_lmap is not None else raw_flat[cum_bytes[idx] : cum_bytes[idx + 1]]
+                        img = src_t.to(self.visual.device, non_blocking=True).float().view(1, c, h, w)
                         if h != rh or w != rw:
                             img = F.interpolate(img, size=[rh, rw], mode="bicubic", align_corners=False, antialias=True)
                             img = img.clamp_(0, 255).round_()
@@ -265,10 +274,57 @@ def apply_fast_patchify_patch() -> None:
             logger.info("[patch_rsi_vit_opt] Patched _AscendVLPreprocessMixin._resize_and_patchify (batched 8D + identity skip)")
         orig_sel = getattr(_AscendVLPreprocessMixin, "select_encoder_cudagraph_items", None)
         if orig_sel is not None and not getattr(orig_sel, "_rsi_cg_sel_wrapped", False):
+            _w7_zc_logged = [False]
             def _rsi_select_encoder_cudagraph_items(self, mm_kwargs, indices):
                 prev = getattr(self, "_rsi_in_encoder_cg_select", False)
                 self._rsi_in_encoder_cg_select = True
                 try:
+                    if (
+                        "image_hw" in mm_kwargs
+                        and indices
+                        and torch.is_tensor(mm_kwargs.get("pixel_values"))
+                        and mm_kwargs["pixel_values"].numel() == 0
+                    ):
+                        from vllm_ascend.patch.platform.patch_mm_opt import phase2 as _p2_mod
+                        from vllm_ascend.models.qwen3_5_vl import _DEVICE_PREPROCESS_DONE
+                        _act = getattr(_p2_mod, "_W7_ACTIVE_LOADED_MAP", None)
+                        if _act is not None and all(i in _act[0] for i in indices):
+                            _lmap = _act[0]
+                            hw_list = mm_kwargs["image_hw"].tolist()
+                            grid_thw = self._get_grid_thw_by_modality(mm_kwargs)
+                            selected_hw = [hw_list[i] for i in indices]
+                            selected_grid = [grid_thw[i] for i in indices]
+                            total_bytes = sum(int(_lmap[i].numel()) for i in indices)
+                            if total_bytes <= 64 * 1024 * 1024:
+                                buf = _PINNED_U8_BUF.get(0)
+                                if buf is None or buf.numel() < total_bytes:
+                                    buf = torch.empty(max(total_bytes, 16 * 1024 * 1024), dtype=torch.uint8, pin_memory=True)
+                                    _PINNED_U8_BUF[0] = buf
+                                local_pin = buf[:total_bytes]
+                                off = 0
+                                for i in indices:
+                                    t_i = _lmap[i]
+                                    n_i = int(t_i.numel())
+                                    local_pin[off : off + n_i].copy_(t_i)
+                                    off += n_i
+                            else:
+                                local_pin = torch.cat([_lmap[i] for i in indices])
+                            image_input = {
+                                "type": "pixel_values",
+                                "pixel_values": local_pin,
+                                "image_grid_thw": torch.tensor(selected_grid, dtype=torch.long),
+                                "image_hw": torch.tensor(selected_hw, dtype=torch.long),
+                            }
+                            patches = self._resize_and_patchify(image_input, image_input["image_grid_thw"])
+                            pixel_values = self.input_norm(patches, self.visual.dtype)
+                            if not _w7_zc_logged[0]:
+                                _w7_zc_logged[0] = True
+                                logger.info("[patch_rsi_vit_opt] HIT Wave 7.9 Zero-Cat Direct-Pinned select_encoder_cudagraph_items! owned=%d bytes=%d (kills 4ms aten::cat!)", len(indices), total_bytes)
+                            return {
+                                "pixel_values": pixel_values,
+                                "image_grid_thw": selected_grid,
+                                _DEVICE_PREPROCESS_DONE: True,
+                            }
                     return orig_sel(self, mm_kwargs, indices)
                 finally:
                     self._rsi_in_encoder_cg_select = prev

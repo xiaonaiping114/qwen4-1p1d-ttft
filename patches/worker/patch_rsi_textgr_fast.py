@@ -35,6 +35,7 @@ _USE_NZ = os.environ.get("RSI_ASCENDC_TEXTGR_NZ", "1") == "1"
 _FUSE_RS_HC = os.environ.get("RSI_FUSE_RS_HC", "0") == "1"
 _P2P_ZERO_COPY = os.environ.get("RSI_P2P_ZERO_COPY", "0") == "1"
 _INT8_NORM = os.environ.get("RSI_TEXTGR_INT8_NORM", "0") == "1"
+_UP_TNZ = os.environ.get("RSI_W7_TEXTGR_UP_TNZ", "0") == "1"
 _PATCHED = False
 
 
@@ -127,6 +128,86 @@ def _register_decode_ar_hc_op() -> None:
             fake_impl=rsi_decode_ar_hc_combine_norm_fake,
         )
         logger.info("[patch_rsi_textgr_fast] Registered W5 ACLGraph-native custom op vllm.rsi_decode_ar_hc_combine_norm")
+
+        if not hasattr(torch.ops.vllm, "rsi_decode_ar_add_hc_combine_norm"):
+            logged_add_hit = [False]
+
+            def rsi_decode_ar_add_hc_combine_norm(
+                blk_local: torch.Tensor,
+                shared_local: torch.Tensor,
+                hidden_states: torch.Tensor,
+                injection: torch.Tensor,
+                gamma_plus_1: torch.Tensor,
+                eps: float,
+                hc_count: int,
+            ) -> tuple[torch.Tensor, torch.Tensor]:
+                tp_grp = get_tp_group()
+                ws = tp_grp.world_size
+                rows = int(blk_local.shape[0])
+                if (
+                    ws == 4
+                    and 0 < rows <= 16
+                    and blk_local.dtype == torch.bfloat16
+                    and shared_local.dtype == torch.bfloat16
+                    and hidden_states.dtype == torch.bfloat16
+                    and blk_local.shape[1] <= 4096
+                    and (blk_local.shape[1] % 16) == 0
+                    and hasattr(torch.ops, "rsi_ascendc")
+                    and hasattr(torch.ops.rsi_ascendc, "p2p_hccs_allreduce_add_hc_combine_norm_small_out")
+                ):
+                    from vllm_ascend.patch.worker.patch_rsi_p2p_hccs import is_p2p_hccs_ready
+
+                    if is_p2p_hccs_ready(ws):
+                        if not logged_add_hit[0]:
+                            logged_add_hit[0] = True
+                            logger.info(
+                                "[patch_rsi_textgr_fast] HIT W7.7 Fused SharedAdd+P2P AR+HC! shape=%s hc=%d",
+                                tuple(blk_local.shape),
+                                int(hc_count),
+                            )
+                        comb_out = torch.empty_like(hidden_states)
+                        norm_out = torch.empty_like(hidden_states)
+                        torch.ops.rsi_ascendc.p2p_hccs_allreduce_add_hc_combine_norm_small_out(
+                            blk_local,
+                            shared_local,
+                            hidden_states,
+                            injection,
+                            gamma_plus_1,
+                            comb_out,
+                            norm_out,
+                            float(eps),
+                            int(hc_count),
+                            0,
+                        )
+                        return comb_out, norm_out
+                reduced = tp_grp.all_reduce(blk_local + shared_local)
+                return torch.ops.rsi_ascendc.hc_combine_norm(
+                    hidden_states,
+                    reduced,
+                    injection,
+                    gamma_plus_1,
+                    float(eps),
+                    int(hc_count),
+                    True,
+                )
+
+            def rsi_decode_ar_add_hc_combine_norm_fake(
+                blk_local: torch.Tensor,
+                shared_local: torch.Tensor,
+                hidden_states: torch.Tensor,
+                injection: torch.Tensor,
+                gamma_plus_1: torch.Tensor,
+                eps: float,
+                hc_count: int,
+            ) -> tuple[torch.Tensor, torch.Tensor]:
+                return torch.empty_like(hidden_states), torch.empty_like(hidden_states)
+
+            direct_register_custom_op(
+                op_name="rsi_decode_ar_add_hc_combine_norm",
+                op_func=rsi_decode_ar_add_hc_combine_norm,
+                fake_impl=rsi_decode_ar_add_hc_combine_norm_fake,
+            )
+            logger.info("[patch_rsi_textgr_fast] Registered W7.7 ACLGraph-native custom op vllm.rsi_decode_ar_add_hc_combine_norm")
     except Exception as exc:
         logger.warning("[patch_rsi_textgr_fast] Failed to register rsi_decode_ar_hc_combine_norm: %s", exc)
 
@@ -398,6 +479,15 @@ def apply() -> None:
                 self._rsi_gamma_plus_1 = (self._textgr_gamma.detach().float() + 1.0).contiguous()
                 self._rsi_tgr_down = down_final
                 self._rsi_tgr_up = up_final
+                self._rsi_tgr_up_t_nz = None
+                if _UP_TNZ:
+                    try:
+                        import torch_npu as _tnpu_u
+                        _u_tnz = _tnpu_u.npu_format_cast(up_raw.t().contiguous(), ACL_FORMAT_FRACTAL_NZ)
+                        if _tnpu_u.get_npu_format(_u_tnz) == ACL_FORMAT_FRACTAL_NZ:
+                            self._rsi_tgr_up_t_nz = _u_tnz
+                    except Exception:
+                        pass
                 self._rsi_tgr_eps = float(self.config.rms_norm_eps)
                 self._rsi_tgr_hc = int(self.hc_count)
                 self._rsi_tgr_lowrank = int(self.config.hc_lowrank)
@@ -439,7 +529,35 @@ def apply() -> None:
 
         def _rsi_combine_and_mix(self, hidden_states, prev_block_output, prev_injection):
             if getattr(self, "_rsi_tgr_ready", False):
-                if getattr(self, "_w5_fused_decode_ar", False) and hasattr(
+                if isinstance(prev_block_output, tuple):
+                    _blk_r, _blk_s = prev_block_output
+                    if getattr(self, "_w5_fused_decode_ar", False) and hasattr(
+                        torch.ops.vllm, "rsi_decode_ar_add_hc_combine_norm"
+                    ):
+                        combined, normalized = torch.ops.vllm.rsi_decode_ar_add_hc_combine_norm(
+                            _blk_r,
+                            _blk_s,
+                            hidden_states,
+                            prev_injection,
+                            self._rsi_gamma_plus_1,
+                            self._rsi_tgr_eps,
+                            self._rsi_tgr_hc,
+                        )
+                    else:
+                        _summed = _blk_r + _blk_s
+                        if getattr(self, "_w5_fused_decode_ar", False) and hasattr(
+                            torch.ops.vllm, "rsi_decode_ar_hc_combine_norm"
+                        ):
+                            combined, normalized = torch.ops.vllm.rsi_decode_ar_hc_combine_norm(
+                                _summed, hidden_states, prev_injection,
+                                self._rsi_gamma_plus_1, self._rsi_tgr_eps, self._rsi_tgr_hc,
+                            )
+                        else:
+                            combined, normalized = torch.ops.rsi_ascendc.hc_combine_norm(
+                                hidden_states, _summed, prev_injection,
+                                self._rsi_gamma_plus_1, self._rsi_tgr_eps, self._rsi_tgr_hc, True,
+                            )
+                elif getattr(self, "_w5_fused_decode_ar", False) and hasattr(
                     torch.ops.vllm, "rsi_decode_ar_hc_combine_norm"
                 ):
                     combined, normalized = torch.ops.vllm.rsi_decode_ar_hc_combine_norm(
@@ -467,7 +585,7 @@ def apply() -> None:
                     self._rsi_tgr_hc,
                     self._rsi_tgr_use_combine,
                 )
-                gate = F.linear(activated, self._rsi_tgr_up)
+                gate = torch.matmul(activated, self._rsi_tgr_up_t_nz) if self._rsi_tgr_up_t_nz is not None else F.linear(activated, self._rsi_tgr_up)
                 mixed = torch.ops.rsi_ascendc.hc_gate_mix(normalized, gate, self._rsi_tgr_hc)
                 return combined, mixed, (injection if self._rsi_tgr_use_combine else None)
             return orig_combine_and_mix(self, hidden_states, prev_block_output, prev_injection)
@@ -490,7 +608,7 @@ def apply() -> None:
                     self._rsi_tgr_hc,
                     self._rsi_tgr_use_combine,
                 )
-                gate = F.linear(activated, self._rsi_tgr_up)
+                gate = torch.matmul(activated, self._rsi_tgr_up_t_nz) if self._rsi_tgr_up_t_nz is not None else F.linear(activated, self._rsi_tgr_up)
                 mixed = torch.ops.rsi_ascendc.hc_gate_mix(normalized, gate, self._rsi_tgr_hc)
                 return hidden_states, mixed, (injection if self._rsi_tgr_use_combine else None)
             return orig_mix(self, hidden_states)
@@ -517,7 +635,7 @@ def apply() -> None:
                     self._rsi_tgr_hc,
                     self._rsi_tgr_use_combine,
                 )
-                gate = F.linear(activated, self._rsi_tgr_up)
+                gate = torch.matmul(activated, self._rsi_tgr_up_t_nz) if self._rsi_tgr_up_t_nz is not None else F.linear(activated, self._rsi_tgr_up)
                 mixed, q_i8, s_f32 = torch.ops.rsi_ascendc.hc_gate_mix_quant(
                     normalized, gate, self._rsi_tgr_hc, bool(write_bf16)
                 )
@@ -550,7 +668,7 @@ def apply() -> None:
                     self._rsi_tgr_hc,
                     self._rsi_tgr_use_combine,
                 )
-                gate = F.linear(activated, self._rsi_tgr_up)
+                gate = torch.matmul(activated, self._rsi_tgr_up_t_nz) if self._rsi_tgr_up_t_nz is not None else F.linear(activated, self._rsi_tgr_up)
                 mixed, q_i8, s_f32 = torch.ops.rsi_ascendc.hc_gate_mix_quant(
                     normalized, gate, self._rsi_tgr_hc, bool(write_bf16)
                 )
@@ -600,7 +718,7 @@ def apply() -> None:
                     self._rsi_tgr_hc,
                     self._rsi_tgr_use_combine,
                 )
-                gate = F.linear(activated, self._rsi_tgr_up)
+                gate = torch.matmul(activated, self._rsi_tgr_up_t_nz) if self._rsi_tgr_up_t_nz is not None else F.linear(activated, self._rsi_tgr_up)
                 mixed = torch.ops.rsi_ascendc.hc_gate_mix_int8(norm_q, norm_scale, gate, self._rsi_tgr_hc)
                 return combined, mixed, (injection if self._rsi_tgr_use_combine else None)
             if (
@@ -627,7 +745,7 @@ def apply() -> None:
                     self._rsi_tgr_hc,
                     self._rsi_tgr_use_combine,
                 )
-                gate = F.linear(activated, self._rsi_tgr_up)
+                gate = torch.matmul(activated, self._rsi_tgr_up_t_nz) if self._rsi_tgr_up_t_nz is not None else F.linear(activated, self._rsi_tgr_up)
                 mixed = torch.ops.rsi_ascendc.hc_gate_mix(normalized, gate, self._rsi_tgr_hc)
                 return combined, mixed, (injection if self._rsi_tgr_use_combine else None)
             from vllm_ascend.models.common.ops.sequence_parallel import sp_reduce_scatter
@@ -667,7 +785,7 @@ def apply() -> None:
                     self._rsi_tgr_hc,
                     self._rsi_tgr_use_combine,
                 )
-                gate = F.linear(activated, self._rsi_tgr_up)
+                gate = torch.matmul(activated, self._rsi_tgr_up_t_nz) if self._rsi_tgr_up_t_nz is not None else F.linear(activated, self._rsi_tgr_up)
                 full_rows = norm_q.shape[0] * tp_ws
                 cols = norm_q.shape[1] // self._rsi_tgr_hc
                 if (
@@ -716,7 +834,7 @@ def apply() -> None:
                 self._rsi_tgr_hc,
                 self._rsi_tgr_use_combine,
             )
-            gate = F.linear(activated, self._rsi_tgr_up)
+            gate = torch.matmul(activated, self._rsi_tgr_up_t_nz) if self._rsi_tgr_up_t_nz is not None else F.linear(activated, self._rsi_tgr_up)
             full_rows = normalized.shape[0] * tp_ws
             cols = normalized.shape[1] // self._rsi_tgr_hc
             if (

@@ -532,6 +532,62 @@ at::Tensor qsa_pack_torch(
     return out;
 }
 
+void qsa_pack_out_torch(
+    const at::Tensor& block_indices,
+    const at::Tensor& query_positions,
+    const at::Tensor& sequence_lengths,
+    const at::Tensor& token_to_req,
+    at::Tensor& out,
+    int64_t block_topk,
+    int64_t compress_ratio,
+    int64_t output_width) {
+    TORCH_CHECK(block_indices.is_privateuseone(), "block_indices must be on NPU");
+    TORCH_CHECK(block_indices.scalar_type() == at::kInt, "block_indices must be int32");
+    TORCH_CHECK(sequence_lengths.scalar_type() == at::kInt, "sequence_lengths must be int32");
+    TORCH_CHECK(token_to_req.scalar_type() == at::kInt, "token_to_req must be int32");
+    TORCH_CHECK(out.scalar_type() == at::kInt, "out must be int32");
+    TORCH_CHECK(
+        query_positions.scalar_type() == at::kLong || query_positions.scalar_type() == at::kInt,
+        "query_positions must be int32 or int64");
+    TORCH_CHECK(block_indices.stride(1) == 1 && out.stride(1) == 1, "inner stride must be 1");
+
+    int64_t rows = block_indices.size(0);
+    if (rows == 0) return;
+    TORCH_CHECK(out.size(0) >= rows && out.size(1) >= output_width, "out too small");
+
+    at::Tensor qp = query_positions.is_contiguous() ? query_positions : query_positions.contiguous();
+    at::Tensor t2r = token_to_req.is_contiguous() ? token_to_req : token_to_req.contiguous();
+    at::Tensor sl = sequence_lengths;
+    int64_t strideSeqLens = sl.dim() >= 1 ? sl.stride(0) : 1;
+
+    int64_t availCores = get_vector_core_num();
+    uint32_t usedCores = static_cast<uint32_t>(rows < availCores ? rows : availCores);
+    if (usedCores == 0) usedCores = 1;
+    uint32_t alignedW = static_cast<uint32_t>(((output_width + 7) / 8) * 8);
+    uint32_t qpIsI64 = (qp.scalar_type() == at::kLong) ? 1U : 0U;
+
+    rsi_launch_custom_async(
+        "rsi_qsa_pack_custom", rsi_qsa_pack_custom,
+        usedCores,
+        static_cast<void*>(nullptr),
+        reinterpret_cast<uint8_t*>(block_indices.data_ptr()),
+        reinterpret_cast<uint8_t*>(qp.data_ptr()),
+        reinterpret_cast<uint8_t*>(sl.data_ptr()),
+        reinterpret_cast<uint8_t*>(t2r.data_ptr()),
+        reinterpret_cast<uint8_t*>(out.data_ptr()),
+        static_cast<uint32_t>(rows),
+        static_cast<uint32_t>(sl.size(0)),
+        static_cast<uint32_t>(block_topk),
+        static_cast<uint32_t>(compress_ratio),
+        static_cast<uint32_t>(output_width),
+        alignedW,
+        static_cast<uint32_t>(block_indices.stride(0)),
+        static_cast<uint32_t>(strideSeqLens),
+        static_cast<uint32_t>(out.stride(0)),
+        usedCores,
+        qpIsI64);
+}
+
 static at::Tensor launch_hc_combine_impl(
     const at::Tensor& residual,
     const at::Tensor& block_input,
@@ -1786,9 +1842,11 @@ void store_qsa_rows_i64_torch(
     if (rows2d.stride(1) != 1) rows2d = rows2d.contiguous();
     uint32_t slotsIsInt64 = (slotsC.scalar_type() == at::kLong) ? 1U : 0U;
     TORCH_CHECK(slotsIsInt64 || slotsC.scalar_type() == at::kInt, "slot_mapping must be int32 or int64");
+    uint32_t bd_qsa_i64 = static_cast<uint32_t>(std::min<int64_t>(num_rows, 48));
+    if (bd_qsa_i64 == 0U) bd_qsa_i64 = 1U;
     rsi_launch_async(
         "launch_rsi_store_qsa_rows_i64", launch_rsi_store_qsa_rows_i64,
-        48U,
+        bd_qsa_i64,
         cache.data_ptr(), slotsC.data_ptr(), rows2d.data_ptr(),
         static_cast<uint32_t>(num_rows), static_cast<uint32_t>(width),
         static_cast<uint32_t>(cache.size(1)), static_cast<uint32_t>(cache.size(0)),

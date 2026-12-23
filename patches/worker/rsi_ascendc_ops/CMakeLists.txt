@@ -36,6 +36,7 @@ add_library(rsi_ascendc_ops SHARED
     op_kernel/rsi_w4_meta_sample.asc
     op_kernel/rsi_w5_decode_ops.asc
     op_kernel/rsi_w6_dispatch_ops.asc
+    op_kernel/rsi_w7_ops.asc
     op_kernel/rsi_fast_triton_kernel.asc
     op_kernel/rsi_rope_qsa_kernel.asc
     op_kernel/rsi_vit_fast_kernel.asc

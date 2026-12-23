@@ -4,7 +4,7 @@
 set -euo pipefail
 
 source "$(dirname "$0")/env.sh"
-CFG_FILE="${2:-$RSI_ROOT/config/w6_pd_dispatch_cpp.json}"
+CFG_FILE="${2:-$RSI_ROOT/config/w7_10_sub7_breakthrough.json}"
 
 check_npu_free() {
     # Refuse to launch if ANY NPU process is currently running outside our containers
@@ -161,7 +161,7 @@ case "${1:-status}" in
         fi
         framework_mounts=(--mount "type=bind,src=$RSI_ROOT/src/vllm-ascend,dst=/vllm-workspace/vllm-ascend")
         framework_mounts+=(--mount "type=bind,src=$RSI_ROOT/src/vllm,dst=/vllm-workspace/vllm")
-        wave_mounts=$(python3 "$RSI_ROOT/config/wave6_overlay.py" "$RSI_ROOT/config/active.json" "$RSI_ROOT/src")
+        wave_mounts=$(python3 "$RSI_ROOT/config/framework_overlay.py" "$RSI_ROOT/config/active.json" "$RSI_ROOT/src")
         while IFS= read -r mount; do
             if [[ -n "$mount" ]]; then
                 framework_mounts+=(--mount "$mount")

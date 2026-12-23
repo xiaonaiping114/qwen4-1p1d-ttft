@@ -2,13 +2,8 @@
 
 Strictly inside `vllm_ascend/patch/worker/` (ZERO edits to `vllm` or `vllm_ascend` core).
 
-Pins each VLLMWorker process to 12 dedicated CPU cores on the exact NUMA node local to its
-assigned Ascend 910B1 NPU (discovered from `npu-smi info -t topo` on B1):
-  - NPU 0 -> CPUs 144-155   |   NPU 4 -> CPUs  96-107
-  - NPU 1 -> CPUs   0-11    |   NPU 5 -> CPUs  48-59
-  - NPU 2 -> CPUs 156-167   |   NPU 6 -> CPUs 108-119
-  - NPU 3 -> CPUs  12-23    |   NPU 7 -> CPUs  60-71
-Eliminates cross-NUMA PCIe/HBM/shm latency on 40M-row PLE table, ViT shm reads, and ACLGraph launch!
+Worker affinity uses the measured 192-CPU topology in _B1_NPU_TO_CPUS below.
+Recheck worker, sidecar and Decode EngineCore masks before using another host.
 
 Env var:
   - `RSI_NUMA_BIND=1`
@@ -34,8 +29,8 @@ _B1_NPU_TO_CPUS: dict[int, list[int]] = {
     1: list(range(4, 14)),
     2: list(range(156, 168)),
     3: list(range(14, 24)),
-    4: list(range(96, 108)),
-    5: list(range(48, 60)),
+    4: list(range(100, 108)),
+    5: list(range(52, 60)),
     6: list(range(108, 120)),
     7: list(range(60, 72)),
 }

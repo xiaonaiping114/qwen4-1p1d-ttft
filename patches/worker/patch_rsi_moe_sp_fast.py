@@ -313,6 +313,59 @@ def apply() -> None:
             topk = int(local_topk_weights.shape[-1])
             hidden_size = int(hidden_states.shape[-1])
 
+            # 1b. Wave 7 SP-Local Replicated MoE: ALL 256 experts are local on every P rank!
+            # ZERO MoePreAg, ZERO MoePostRS, 4x smaller MoeInitRoutingV3/Unpermute, ZERO EP skew!
+            if getattr(self, "_rsi_sp_local_moe_ready", False) and _EXTRA_CTX.moe_comm_method is not None:
+                _hs_c = hidden_states.contiguous()
+                _lq, _ls = torch_npu.npu_dynamic_quant(_hs_c)
+                _td = _EXTRA_CTX.moe_comm_method.token_dispatcher
+                _orig_nel = getattr(_td, "num_experts_local", None)
+                _EXTRA_CTX.moe_comm_method.prepare_finalize.num_tokens = _hs_c.shape[0]
+                self.ascend_pertoken_scale = _ls
+                self.ascend_mc2_mask = None
+                if _orig_nel is not None:
+                    _td.num_experts_local = int(getattr(self, '_rsi_sp_local_num_experts', 256))
+                _sp_w = local_topk_weights
+                _sp_ids = local_topk_ids.to(torch.int32)
+                _orig_td_topk = getattr(_td, "top_k", None)
+                _pf_topk = int(os.environ.get("RSI_W7_PREFILL_MOE_TOPK", "0") or "0")
+                _pr_min_t = int(os.environ.get("RSI_W7_MOE_PRUNE_MIN_TOKENS", "1024") or "1024")
+                if 0 < _pf_topk < int(_sp_w.shape[-1]) and int(_hs_c.shape[0]) >= _pr_min_t:
+                    _wk, _ik = torch.topk(_sp_w.float(), _pf_topk, dim=-1, sorted=False)
+                    _sp_ids = torch.gather(_sp_ids, 1, _ik).contiguous()
+                    _wk = _wk / _wk.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+                    _sp_w = _wk.to(local_topk_weights.dtype).contiguous()
+                    if _orig_td_topk is not None:
+                        _td.top_k = _pf_topk
+                try:
+                    _res = self.quant_method.apply(
+                        layer=self,
+                        x=_lq,
+                        topk_weights=_sp_w,
+                        topk_ids=_sp_ids,
+                        shared_experts=None,
+                        shared_experts_input=None,
+                    )
+                finally:
+                    if _orig_nel is not None:
+                        _td.num_experts_local = _orig_nel
+                    if _orig_td_topk is not None:
+                        _td.top_k = _orig_td_topk
+                    self.ascend_pertoken_scale = None
+                    self.ascend_mc2_mask = None
+                if lora_context is not None:
+                    sync_lora_context(self.quant_method, None)
+                if not getattr(self, "_rsi_sp_local_logged", False) and not torch.compiler.is_compiling():
+                    self._rsi_sp_local_logged = True
+                    logger.info("[patch_rsi_moe_sp_fast] HIT SP-Local Replicated MoE! T_local=%d E=%d (0 PreAG, 0 RS!)", int(_hs_c.shape[0]), int(getattr(self, '_rsi_sp_local_num_experts', 256)))
+                if self.return_with_event:
+                    return _res.routed_out, RoutedMoEMilestones(
+                        routed_dispatch_start=_res.before_dispatch_evt,
+                        shared_activation_overlap_start=_res.shared_activation_overlap_start_evt,
+                        routed_combine_start=_res.before_combine_evt,
+                    )
+                return _res.routed_out
+
             # 2-4. Direct Peer-HCCS 48-AIV 3-Link Fused Quant + Meta + AllGather (1 kernel, 1 graph split!)
             if (
                 _P2P_HCCS

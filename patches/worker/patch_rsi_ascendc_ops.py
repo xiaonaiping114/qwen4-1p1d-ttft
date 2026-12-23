@@ -101,12 +101,33 @@ def _install_qsa_pack_ascendc() -> bool:
             ) -> Any:
                 rows_i = int(rows)
                 if (
-                    rows_i >= 64
+                    rows_i >= 1
                     and block_indices.device.type == "npu"
                     and stride_blocks_column == 1
                     and stride_output_column == 1
                     and not torch.compiler.is_compiling()
                 ):
+                    if hasattr(torch.ops.rsi_ascendc, "qsa_pack_out"):
+                        if not self._logged:
+                            self._logged = True
+                            logger.info(
+                                "[patch_rsi_ascendc_ops] HIT Wave 7.6 Zero-Alloc AscendC qsa_pack_out rows=%d topk=%d out_w=%d stride_out=%d",
+                                rows_i,
+                                BLOCK_TOPK,
+                                OUTPUT_WIDTH,
+                                int(stride_output_row),
+                            )
+                        torch.ops.rsi_ascendc.qsa_pack_out(
+                            block_indices,
+                            query_positions,
+                            sequence_lengths,
+                            token_to_req,
+                            out[:rows_i, :OUTPUT_WIDTH],
+                            int(BLOCK_TOPK),
+                            int(COMPRESS_RATIO),
+                            int(OUTPUT_WIDTH),
+                        )
+                        return None
                     if not self._logged:
                         self._logged = True
                         logger.info(

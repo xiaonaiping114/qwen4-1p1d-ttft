@@ -624,7 +624,35 @@ static void compute_slot_mappings_out_meta(const at::Tensor&, const at::Tensor&,
 static void prepare_qsa_lengths_out_meta(const at::Tensor&, const at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, int64_t, int64_t, int64_t) {}
 static void update_draft_inputs_out_meta(at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, int64_t, int64_t, bool) {}
 static void p2p_hccs_allreduce_hc_combine_norm_small_out_meta(const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, at::Tensor&, at::Tensor&, double, int64_t, int64_t) {}
+static void p2p_hccs_allreduce_add_hc_combine_norm_small_out_meta(const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, at::Tensor&, at::Tensor&, double, int64_t, int64_t) {}
+static void p2p_hccs_pair_qsp_rs_hc_combine_norm_out_meta(const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, at::Tensor&, at::Tensor&, double, int64_t, int64_t, int64_t) {}
 static void greedy_finalize_meta(at::Tensor&, at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, int64_t) {}
+
+
+void hc_add_combine_norm_out_meta(
+    const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
+    at::Tensor&, at::Tensor&, double, int64_t) {}
+
+void build_qsa_metadata_decode_out_meta(
+    const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
+    at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&,
+    int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, bool) {}
+
+void p2p_hccs_local_argmax_out_meta(
+    const at::Tensor&, at::Tensor&, int64_t, int64_t) {}
+void greedy_verify_from_argmax_out_meta(
+    const at::Tensor&, const at::Tensor&, const at::Tensor&, at::Tensor&, at::Tensor&) {}
+
+
+void qsa_pack_out_meta(
+    const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
+    at::Tensor&, int64_t, int64_t, int64_t) {}
+
+std::tuple<at::Tensor, at::Tensor> moe_mask_weights_prune_meta(
+    const at::Tensor& topk_weights, const at::Tensor& topk_ids,
+    int64_t, int64_t, double, int64_t, int64_t) {
+    return std::make_tuple(at::empty_like(topk_weights), at::empty_like(topk_ids, topk_ids.options().dtype(at::kInt)));
+}
 
 TORCH_LIBRARY(rsi_ascendc, m) {
     m.def("qsa_pack(Tensor block_indices, Tensor query_positions, Tensor sequence_lengths, "
@@ -717,9 +745,17 @@ TORCH_LIBRARY(rsi_ascendc, m) {
     m.def("prepare_qsa_lengths_out(Tensor lengths, Tensor query_start_loc, Tensor(a!) compressed_lengths, Tensor(b!) residual_lengths, Tensor(c!) cu_seqlens_q, int requests, int rows, int compress_ratio) -> ()");
     m.def("update_draft_inputs_out(Tensor(a!) output_draft_tokens, Tensor(b!) next_input_hidden_states, Tensor(c!) input_ids, Tensor(d!) positions, Tensor(e!) sample_src_positions, Tensor(f!) seq_lens, Tensor draft_tokens, Tensor current_draft_step, Tensor hidden_states, Tensor max_model_len, int num_reqs, int num_speculative_steps, bool advance_draft_positions) -> ()");
     m.def("p2p_hccs_allreduce_hc_combine_norm_small_out(Tensor blk_local, Tensor residual, Tensor injection, Tensor gamma_plus_1, Tensor(a!) comb_out, Tensor(b!) norm_out, float eps, int hc_count, int block_dim) -> ()");
+    m.def("p2p_hccs_allreduce_add_hc_combine_norm_small_out(Tensor blk_local, Tensor shared_local, Tensor residual, Tensor injection, Tensor gamma_plus_1, Tensor(a!) comb_out, Tensor(b!) norm_out, float eps, int hc_count, int block_dim) -> ()");
+    m.def("p2p_hccs_pair_qsp_rs_hc_combine_norm_out(Tensor owned_o_bf16, Tensor residual, Tensor injection, Tensor gamma_plus_1, Tensor(a!) comb_out, Tensor(b!) norm_out, float eps, int hc_count, int total_rows, int blk) -> ()");
     m.def("greedy_finalize(Tensor(a!) sampled, Tensor(b!) num_sampled, Tensor local_argmax, Tensor local_max, Tensor rejected_step, Tensor cu_num_logits, int num_blocks) -> ()");
     m.def("decode_textgr_fused_bf16(Tensor residual, Tensor block_output, Tensor prev_injection, Tensor gamma_plus_1, Tensor w_down, Tensor w_up_packed, Tensor workspace, float eps, bool has_combine, bool has_inject) -> (Tensor, Tensor, Tensor)");
     m.def("gdn_o_bnsd_p3_gated_rmsnorm_quant_dyn_out(Tensor ob, Tensor corr1, Tensor corr2, Tensor packed_qkvzba, Tensor weight, Tensor dyn_meta, Tensor final_state, Tensor(c!) ssm_state, Tensor(a!) out_q, Tensor(b!) out_s, int t1, int t2, int z_col_off, float eps, int act_id) -> ()");
+    m.def("hc_add_combine_norm_out(Tensor residual, Tensor routed, Tensor shared, Tensor injection, Tensor gamma_plus_1, Tensor(a!) comb_out, Tensor(b!) norm_out, float eps, int hc_count) -> ()");
+    m.def("build_qsa_metadata_decode_out(Tensor query_start_loc, Tensor seq_lens, Tensor common_slot_mapping, Tensor block_table, Tensor(a!) token_to_req, Tensor(b!) logical_positions, Tensor(c!) visible_blocks, Tensor(d!) slot_mapping, Tensor(e!) k_work_metadata, int num_reqs, int num_mapped_tokens, int num_tokens, int max_num_work, int storage_block_size, int compress_ratio, int circular_buffer_size, bool build_k_work) -> ()");
+    m.def("p2p_hccs_local_argmax_out(Tensor logits, Tensor(a!) out, int vocab_start, int valid_local_vocab) -> ()");
+    m.def("qsa_pack_out(Tensor block_indices, Tensor query_positions, Tensor sequence_lengths, Tensor token_to_req, Tensor(a!) out, int block_topk, int compress_ratio, int output_width) -> ()");
+    m.def("moe_mask_weights_prune(Tensor topk_weights, Tensor topk_ids, int first_expert, int last_expert, float prune_ratio, int min_k, int drop_expert_id) -> (Tensor, Tensor)");
+    m.def("greedy_verify_from_argmax_out(Tensor target_argmax, Tensor draft_sampled, Tensor cu_num_logits, Tensor(a!) sampled, Tensor(b!) num_sampled) -> ()");
 }
 
 TORCH_LIBRARY_IMPL(rsi_ascendc, PrivateUse1, m) {
@@ -804,9 +840,17 @@ TORCH_LIBRARY_IMPL(rsi_ascendc, PrivateUse1, m) {
     m.impl("prepare_qsa_lengths_out", TORCH_FN(rsi_ascendc::prepare_qsa_lengths_out_torch));
     m.impl("update_draft_inputs_out", TORCH_FN(rsi_ascendc::update_draft_inputs_out_torch));
     m.impl("p2p_hccs_allreduce_hc_combine_norm_small_out", TORCH_FN(rsi_ascendc::p2p_hccs_allreduce_hc_combine_norm_small_out_torch));
+    m.impl("p2p_hccs_allreduce_add_hc_combine_norm_small_out", TORCH_FN(rsi_ascendc::p2p_hccs_allreduce_add_hc_combine_norm_small_out_torch));
+    m.impl("p2p_hccs_pair_qsp_rs_hc_combine_norm_out", TORCH_FN(rsi_ascendc::p2p_hccs_pair_qsp_rs_hc_combine_norm_out_torch));
     m.impl("greedy_finalize", TORCH_FN(rsi_ascendc::greedy_finalize_torch));
     m.impl("decode_textgr_fused_bf16", TORCH_FN(rsi_ascendc::decode_textgr_fused_bf16_torch));
     m.impl("gdn_o_bnsd_p3_gated_rmsnorm_quant_dyn_out", TORCH_FN(rsi_ascendc::gdn_o_bnsd_p3_gated_rmsnorm_quant_dyn_out_torch));
+    m.impl("hc_add_combine_norm_out", TORCH_FN(rsi_ascendc::hc_add_combine_norm_out_torch));
+    m.impl("build_qsa_metadata_decode_out", TORCH_FN(rsi_ascendc::build_qsa_metadata_decode_out_torch));
+    m.impl("p2p_hccs_local_argmax_out", TORCH_FN(rsi_ascendc::p2p_hccs_local_argmax_out_torch));
+    m.impl("qsa_pack_out", TORCH_FN(rsi_ascendc::qsa_pack_out_torch));
+    m.impl("moe_mask_weights_prune", TORCH_FN(rsi_ascendc::moe_mask_weights_prune_torch));
+    m.impl("greedy_verify_from_argmax_out", TORCH_FN(rsi_ascendc::greedy_verify_from_argmax_out_torch));
 }
 
 TORCH_LIBRARY_IMPL(rsi_ascendc, Meta, m) {
@@ -891,7 +935,15 @@ TORCH_LIBRARY_IMPL(rsi_ascendc, Meta, m) {
     m.impl("prepare_qsa_lengths_out", &prepare_qsa_lengths_out_meta);
     m.impl("update_draft_inputs_out", &update_draft_inputs_out_meta);
     m.impl("p2p_hccs_allreduce_hc_combine_norm_small_out", &p2p_hccs_allreduce_hc_combine_norm_small_out_meta);
+    m.impl("p2p_hccs_allreduce_add_hc_combine_norm_small_out", &p2p_hccs_allreduce_add_hc_combine_norm_small_out_meta);
+    m.impl("p2p_hccs_pair_qsp_rs_hc_combine_norm_out", &p2p_hccs_pair_qsp_rs_hc_combine_norm_out_meta);
     m.impl("greedy_finalize", &greedy_finalize_meta);
     m.impl("decode_textgr_fused_bf16", &decode_textgr_fused_bf16_meta);
     m.impl("gdn_o_bnsd_p3_gated_rmsnorm_quant_dyn_out", &gdn_o_bnsd_p3_gated_rmsnorm_quant_dyn_out_meta);
+    m.impl("hc_add_combine_norm_out", &hc_add_combine_norm_out_meta);
+    m.impl("build_qsa_metadata_decode_out", &build_qsa_metadata_decode_out_meta);
+    m.impl("p2p_hccs_local_argmax_out", &p2p_hccs_local_argmax_out_meta);
+    m.impl("qsa_pack_out", &qsa_pack_out_meta);
+    m.impl("moe_mask_weights_prune", &moe_mask_weights_prune_meta);
+    m.impl("greedy_verify_from_argmax_out", &greedy_verify_from_argmax_out_meta);
 }

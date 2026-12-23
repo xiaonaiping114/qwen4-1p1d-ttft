@@ -155,6 +155,8 @@ if _rsi_os.environ.get("RSI_QSA_PREAG_QUANT", "0") == "1":
     from vllm.config.compilation import CompilationConfig as _RsiCC
     if "vllm::rsi_qsa_prepare_prepared_with_output" not in _RsiCC._attention_ops:
         _RsiCC._attention_ops.append("vllm::rsi_qsa_prepare_prepared_with_output")
+    if "vllm::rsi_qsa_pair_qo_rs_hc" not in _RsiCC._attention_ops:
+        _RsiCC._attention_ops.append("vllm::rsi_qsa_pair_qo_rs_hc")
 
 if _rsi_os.environ.get("RSI_L39_ASYNC_MTP_AG", "0") == "1":
     from vllm.config.compilation import CompilationConfig as _RsiCC
